@@ -54,6 +54,10 @@ DEFAULTS: Dict[str, Any] = {
         "max_event_digest": 12,
         "npc_memory_keep": 24,
     },
+    "narration": {
+        "enabled": True,
+        "batch": 12,
+    },
     "game": {
         "db_path": "data/world.db",
         "autosave": True,

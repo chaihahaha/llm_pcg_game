@@ -202,6 +202,22 @@ def render_tile_info(wm, x: int, y: int, describe: bool = True) -> str:
     return "\n".join(lines)
 
 
+def format_event(ev: dict) -> str:
+    """A history line: the model's prose if it exists, otherwise a dry fact dump.
+
+    Engine events deliberately carry no authored text, so an un-narrated one is
+    shown as its structured fields — data, not invented flavour.
+    """
+    text = (ev.get("summary") or "").strip()
+    if text:
+        return text
+    data = ev.get("data") or {}
+    if not data:
+        return f"[{ev.get('kind', 'event')}]"
+    body = " ".join(f"{k}={v}" for k, v in data.items() if k != "action")
+    return f"[{data.get('action', ev.get('kind', 'event'))}] {body}".strip()
+
+
 def render_status(player, tick: int, weather: str = "", quest: Optional[dict] = None,
                   llm_stats: Optional[dict] = None) -> str:
     day, hour = int(tick) // 24 + 1, int(tick) % 24

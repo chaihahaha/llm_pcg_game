@@ -64,10 +64,11 @@ class TestSubstrate(unittest.TestCase):
     def test_mood_is_derived_from_needs(self):
         state = dict(sim_state(self.npc))
         state["anger"] = 80.0
-        self.assertEqual(derive_mood(state, 10, 10, 0), "愤怒")
+        # mood is a state enum, not prose: the model is who phrases it
+        self.assertEqual(derive_mood(state, 10, 10, 0), "angry")
         state = {"anger": 0.0, "hunger": 0.0, "fatigue": 0.0, "morale": 90.0}
-        self.assertEqual(derive_mood(state, 10, 10, 0), "愉悦")
-        self.assertEqual(derive_mood(state, 2, 10, 0), "虚弱")
+        self.assertEqual(derive_mood(state, 10, 10, 0), "glad")
+        self.assertEqual(derive_mood(state, 2, 10, 0), "weak")
 
     def test_starvation_costs_hp_and_can_kill(self):
         self.rules.set_rule("starve_at", 30.0)
@@ -78,7 +79,8 @@ class TestSubstrate(unittest.TestCase):
         after = self.store.get_npc(self.npc["id"])
         self.assertLessEqual(after["hp"], 6)
         self.assertEqual(after["alive"], 0, "an NPC left starving must eventually die")
-        self.assertTrue(any("饥困" in e["summary"] for e in events))
+        self.assertTrue(any((e.get("data") or {}).get("action") == "died" for e in events),
+                        "death must be recorded as a structured fact")
 
     def test_foraging_consumes_food(self):
         self.rules.set_rule("eat_at", 5.0)
@@ -94,12 +96,13 @@ class TestSubstrate(unittest.TestCase):
     def test_mood_override_expires(self):
         # the LLM may declare a mood; the formula takes it back after a while
         self.rules.set_rule("mood_override_hours", 1)
-        self.rules.add_hook("sim_npc", "lambda ctx: {'mood': '狂喜'} if ctx['tick'] < 5 else None")
+        # the hook may assert any wording it likes (here a state key)
+        self.rules.add_hook("sim_npc", "lambda ctx: {'mood': 'elated'} if ctx['tick'] < 5 else None")
         self.sim.step(1, 1, 8, 8)
-        self.assertEqual(self.store.get_npc(self.npc["id"])["mood"], "狂喜")
+        self.assertEqual(self.store.get_npc(self.npc["id"])["mood"], "elated")
         # the hook stops asserting; the deterministic formula resumes control
         self.sim.step(500, 1, 8, 8)
-        self.assertNotEqual(self.store.get_npc(self.npc["id"])["mood"], "狂喜")
+        self.assertNotEqual(self.store.get_npc(self.npc["id"])["mood"], "elated")
 
     def test_llm_hook_can_rewrite_needs_per_npc(self):
         role = self.npc["role"]

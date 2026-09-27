@@ -382,6 +382,18 @@ def action_task(seed: int, intent: str, player_brief: str, scene: str, inventory
     )
 
 
+def narrate_task(seed: int, world_brief: str, facts: str) -> str:
+    return (
+        f"[[TASK:narrate]][[SEED:{seed}]]\n"
+        "下面是这个世界刚刚发生的**结构化事实**（由模拟器产出，不含任何文字描述）。"
+        "请把它们写成编年史条目：第三人称、符合世界观与语言风格、"
+        "保留全部事实与数值，不要新增未给出的事件、人物或动机。\n"
+        f"世界背景：{world_brief}\n"
+        f"事实：\n{facts}\n"
+        '输出 JSON：{"lines":[{"i":序号,"text":"一条20-50字的编年史记录"}]}'
+    )
+
+
 def audit_task(seed: int, material: str) -> str:
     return (
         f"[[TASK:audit]][[SEED:{seed}]]\n"

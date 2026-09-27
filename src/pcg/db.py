@@ -172,8 +172,9 @@ CREATE TABLE IF NOT EXISTS events (
     x INTEGER DEFAULT 0,
     y INTEGER DEFAULT 0,
     kind TEXT DEFAULT 'event',
-    summary TEXT NOT NULL,
-    data_json TEXT DEFAULT '{}'
+    summary TEXT DEFAULT '',     -- empty until the LLM narrates it
+    data_json TEXT DEFAULT '{}',
+    source TEXT DEFAULT 'llm'    -- llm | engine
 );
 CREATE INDEX IF NOT EXISTS idx_events_scope ON events(world_id, lod, tick);
 CREATE INDEX IF NOT EXISTS idx_events_node ON events(node_id);
@@ -340,6 +341,9 @@ class Store:
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(objects)")}
         if "alive" not in cols:
             self.conn.execute("ALTER TABLE objects ADD COLUMN alive INTEGER DEFAULT 1")
+        ev_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}
+        if "source" not in ev_cols:
+            self.conn.execute("ALTER TABLE events ADD COLUMN source TEXT DEFAULT 'llm'")
         npc_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(npcs)")}
         if "appearance" not in npc_cols:
             self.conn.execute("ALTER TABLE npcs ADD COLUMN appearance TEXT DEFAULT ''")
@@ -611,16 +615,16 @@ class Store:
         state = dict(obj.get("state") or {})
         state["destroyed"] = True
         state["destroyed_tick"] = tick
+        state["was_name"] = obj["name"]
         if obj.get("desc"):
             state["last_desc"] = obj["desc"]
-        # Rename and retype so no reader (human or model) can mistake the
-        # remnant for the intact thing: the record must not read
-        # "the mech was destroyed" next to an object still called "the mech".
-        name = obj["name"] if obj["name"].endswith("的残迹") else f"{obj['name']}的残迹"
+        # Retag so no reader can mistake the remnant for the intact thing.  The
+        # *wording* of the ruin is the model's job (it re-describes the tile on
+        # inspect); here we only flip structured state.
         self.conn.execute(
-            "UPDATE objects SET alive=0, hp=0, name=?, kind='ruin', desc=?, state_json=?,"
+            "UPDATE objects SET alive=0, hp=0, kind='ruin', desc=?, state_json=?,"
             " updated_tick=? WHERE id=?",
-            (name[:30], desc or f"（{obj['name']}被毁后的残迹）", _dumps(state), tick, obj_id),
+            (desc[:200], _dumps(state), tick, obj_id),
         )
 
     @staticmethod
@@ -865,12 +869,43 @@ class Store:
 
     # ---------------------------------------------------------------- events
     def add_event(self, world_id: int, tick: int, lod: int, node_id: Optional[int],
-                  x: int, y: int, kind: str, summary: str, data: dict | None = None) -> int:
+                  x: int, y: int, kind: str, summary: str = "", data: dict | None = None,
+                  source: str = "llm") -> int:
+        """Record history.
+
+        ``source="engine"`` events carry **structured facts only** and no prose:
+        the deterministic substrate must not author world narrative, so the text
+        is filled in later by the model (see ``Narrator.narrate_pending``).
+        """
         cur = self.conn.execute(
-            "INSERT INTO events(world_id,tick,lod,node_id,x,y,kind,summary,data_json) VALUES(?,?,?,?,?,?,?,?,?)",
-            (world_id, tick, lod, node_id, x, y, kind, summary, _dumps(data or {})),
+            "INSERT INTO events(world_id,tick,lod,node_id,x,y,kind,summary,data_json,source)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (world_id, tick, lod, node_id, x, y, kind, summary, _dumps(data or {}), source),
         )
         return int(cur.lastrowid)
+
+    def pending_events(self, world_id: int, limit: int = 20) -> List[dict]:
+        """Engine facts that have not been turned into prose yet."""
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE world_id=? AND source='engine' AND summary=''"
+            " ORDER BY id LIMIT ?", (world_id, limit)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["data"] = _loads(d.pop("data_json", "{}"), {})
+            out.append(d)
+        return out
+
+    def get_event(self, event_id: int) -> Optional[dict]:
+        row = self.conn.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["data"] = _loads(d.pop("data_json", "{}"), {})
+        return d
+
+    def set_event_summary(self, event_id: int, text: str) -> None:
+        self.conn.execute("UPDATE events SET summary=? WHERE id=?", (text[:200], event_id))
 
     def recent_events(self, world_id: int, lods: Sequence[int] | None = None, limit: int = 20,
                       node_ids: Sequence[int] | None = None, kinds: Sequence[str] | None = None) -> List[dict]:

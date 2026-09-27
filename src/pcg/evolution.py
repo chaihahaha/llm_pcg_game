@@ -392,7 +392,9 @@ class EvolutionEngine:
                     desc=desc or f"{remnant['name']}变化而来。", hp=0, state=state,
                     updated_tick=tick)
                 self.store.add_event(self.world_id, tick, lod, node["id"], x, y, "transformation",
-                                     f"{remnant['name']}演变为{name or otype}")
+                                     "", {"action": "transformed", "actor": remnant["name"],
+                                          "actor_id": remnant["id"], "into": name or otype},
+                                     source="engine")
                 return
             self.store.add_object(self.world_id, x, y, otype, name, desc, tick=tick)
 
@@ -464,8 +466,9 @@ class EvolutionEngine:
                     self.store.destroy_object(int(oid), tick=tick,
                                               desc=str(ch.get("desc", "") or "")[:200])
                     self.store.add_event(self.world_id, tick, lod, node["id"],
-                                         obj["x"], obj["y"], "destruction",
-                                         f"{obj['name']}被毁")
+                                         obj["x"], obj["y"], "destruction", "",
+                                         {"action": "destroyed", "actor": obj["name"],
+                                          "actor_id": obj["id"]}, source="engine")
             else:
                 patch: Dict[str, Any] = {}
                 if ch.get("desc"):

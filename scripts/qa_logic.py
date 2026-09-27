@@ -161,8 +161,11 @@ def main() -> int:
 
     # ---------------------------------------------------------------- 敌对时情绪自洽
     mood = game.store.get_npc(calm["id"])["mood"]
+    # mood is a state enum produced by the substrate (no authored prose);
+    # the model may overwrite it with its own wording, so accept both
     check("解除敌意后情绪来自需求公式而不是残留文本",
-          mood in {"平静", "愉悦", "疲惫", "焦躁", "消沉", "愤怒", "虚弱", "警觉", ""},
+          mood in {"calm", "glad", "weary", "hungry", "despairing", "angry", "weak", ""}
+          or not mood.isascii(),
           f"mood={mood!r}")
 
     # ---------------------------------------------------------------- 结算

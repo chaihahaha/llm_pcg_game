@@ -6,6 +6,7 @@ recent events/dialogue.  Long-term memory lives in SQLite, not in the prompt.
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Optional
 
 from . import prompts
@@ -91,7 +92,8 @@ class Narrator:
              "hint": str(data.get("hint") or "")},
         )
         self.store.add_event(self.world_id, int(self.store.get_meta("tick", 0) or 0), 3, None,
-                             player.x, player.y, "story", f"新的线索：{title}")
+                             player.x, player.y, "story", "",
+                             {"action": "quest_started", "quest": title}, source="engine")
         self.store.commit()
         return self.store.current_story(self.world_id)
 
@@ -112,30 +114,31 @@ class Narrator:
             lines.append(f"- [{m['kind']}]{about} {m['text']}")
         return "\n".join(lines)
 
-    # A handicap/faculty that must constrain what an NPC can possibly perceive.
-    # It is inferred from the stored traits and, for older saves that predate
-    # the field, from the name/role/personality text itself.
+    # Traits are produced by the model itself; the engine only maps them to
+    # stable identifiers so the *rule* below can be enforced.  No description of
+    # any condition is authored here.
     SENSORY_HINTS = {
-        "blind": (("盲", "失明", "眼瞎", "无视"), "你是盲人：看不见任何东西，不可能知道别人是否在看你、"
-                                              "不可能描述颜色、光线、面貌等视觉细节；只凭听觉、嗅觉、触觉推断。"),
-        "deaf": (("聋", "耳背"), "你是聋人：听不见声音，不要描述听到的内容。"),
-        "mute": (("哑", "失语"), "你无法说话：只能在纸上写、比划或让人代读。"),
-        "lame": (("跛", "瘸"), "你腿脚不便：不能奔跑、跳跃或逃跑。"),
-        "one_eye": (("独眼", "单眼"), "你只有一只眼：视野受限，看不到侧后方的东西。"),
+        "blindness": ("盲", "失明", "眼瞎", "无视", "blind"),
+        "deafness": ("聋", "耳背", "deaf"),
+        "muteness": ("哑", "失语", "mute"),
+        "lameness": ("跛", "瘸", "lame"),
+        "one_eye": ("独眼", "单眼", "one-eyed"),
     }
 
+    CONSTRAINT_RULE = ("以上是硬约束：凡与该特征冲突的感知、动作或描述都做不到；"
+                       "做不到就承认，不要假装能做到。")
+
     def npc_constraints(self, npc: dict) -> List[str]:
-        traits = list((npc.get("state") or {}).get("traits") or [])
+        """Return the NPC's own traits plus the rule that makes them binding."""
+        traits = [str(t).strip() for t in ((npc.get("state") or {}).get("traits") or []) if t]
         blob = " ".join([npc.get("name", ""), npc.get("role", ""), npc.get("personality", ""),
-                         " ".join(str(t) for t in traits)])
-        out: List[str] = []
-        for key, (hints, rule) in self.SENSORY_HINTS.items():
-            if any(h in blob for h in hints) and rule not in out:
-                out.append(rule)
-        if not out:
-            return out
-        out.append("凡与上述限制冲突的事情，你做不到；承认做不到，不要假装能看见/听见。")
-        return out
+                         " ".join(traits)])
+        tags = [key for key, hints in self.SENSORY_HINTS.items()
+                if any(h in blob for h in hints)]
+        if not traits and not tags:
+            return []
+        declared = "、".join(dict.fromkeys(traits + tags))
+        return [f"traits: {declared}", self.CONSTRAINT_RULE]
 
     def stance_digest(self, npc: dict) -> str:
         """How this NPC feels about the player, spelled out as a constraint.
@@ -286,6 +289,41 @@ class Narrator:
             self.logger.info("consolidated %d memories of %s into %d",
                              len(mem), npc["name"], len(merged))
         return True
+
+    # ------------------------------------------------------------- narration
+    def narrate_pending(self, limit: int = 12, force: bool = False) -> int:
+        """Turn engine-produced facts into prose.
+
+        The substrate emits structured facts only (``source="engine"``,
+        ``summary=""``) because the engine must not author world narrative.  The
+        model writes the history text here, once per fact, and the result is
+        stored so it is never re-generated.
+        """
+        pending = self.store.pending_events(self.world_id, limit=limit)
+        if not pending:
+            return 0
+        for batch in (pending[i:i + limit] for i in range(0, len(pending), limit)):
+            facts = "\n".join(f"{i}: {json.dumps(e['data'], ensure_ascii=False)}"
+                              for i, e in enumerate(batch))
+            seed = hash_int("narrate", self.world_id, batch[0]["id"], mod=2 ** 31)
+            msgs = prompts.build(self.wm.world_bible(),
+                                 prompts.narrate_task(seed, self.wm.world_bible(), facts))
+            data = self.llm.json(msgs, task="narrate", max_tokens=900, temperature=0.7,
+                                 default={})
+            written = 0
+            for line in (data.get("lines") or []):
+                try:
+                    idx = int(line.get("i"))
+                except (TypeError, ValueError):
+                    continue
+                text = str(line.get("text", "")).strip()
+                if 0 <= idx < len(batch) and text:
+                    self.store.set_event_summary(int(batch[idx]["id"]), text)
+                    written += 1
+            self.store.commit()
+            if written == 0:
+                break
+        return len(pending)
 
     # ---------------------------------------------------------------- flavour
     def combat_flavor(self, attacker: str, defender: str, result: str, place: str) -> str:

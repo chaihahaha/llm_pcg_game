@@ -44,13 +44,15 @@ EMPTY_VALUES = {"", "无", "none", "null", "n/a", "-", "未知"}
 FOOD_KINDS = {"food", "crop", "meat", "ration", "plant"}
 FIRE_KINDS = {"fire", "campfire", "flame", "brazier"}
 
+# Mood is a *computed state enum*, not prose: the model is the one that phrases
+# it.  Keys are stable identifiers so nothing in the engine authors world text.
 MOOD_BY_STATE = (
-    ("虚弱", lambda s, hp, mx: mx and hp / mx <= 0.3),
-    ("愤怒", lambda s, hp, mx: s["anger"] >= 60),
-    ("焦躁", lambda s, hp, mx: s["hunger"] >= 70),
-    ("疲惫", lambda s, hp, mx: s["fatigue"] >= 80),
-    ("消沉", lambda s, hp, mx: s["morale"] <= 25),
-    ("愉悦", lambda s, hp, mx: s["morale"] >= 75),
+    ("weak", lambda s, hp, mx: mx and hp / mx <= 0.3),
+    ("angry", lambda s, hp, mx: s["anger"] >= 60),
+    ("hungry", lambda s, hp, mx: s["hunger"] >= 70),
+    ("weary", lambda s, hp, mx: s["fatigue"] >= 80),
+    ("despairing", lambda s, hp, mx: s["morale"] <= 25),
+    ("glad", lambda s, hp, mx: s["morale"] >= 75),
 )
 
 
@@ -85,7 +87,7 @@ def derive_mood(state: Dict[str, Any], hp: int, hp_max: int, tick: int,
     for label, test in MOOD_BY_STATE:
         if test(state, hp, hp_max):
             return label
-    return "平静"
+    return "calm"
 
 
 class Simulator:
@@ -145,7 +147,7 @@ class Simulator:
                 state["mood_override"] = mood_override
                 state["mood_override_tick"] = tick
             if hooked.get("note"):
-                out.append(self._event(tick, npc, "sim", str(hooked["note"])[:160]))
+                out.append(self._fact(tick, npc, "sim", "hp_changed", note=str(hooked["note"])[:160]))
             if hooked.get("goal"):
                 state["goal"] = str(hooked["goal"])[:40]
 
@@ -164,8 +166,7 @@ class Simulator:
                 if hp == 0 and npc["alive"]:
                     patch["alive"] = 0
                     patch["status"] = "死亡"
-                    out.append(self._event(tick, npc, "death",
-                                           f"{npc['name']}在饥困中倒下（第{tick // 24 + 1}天）"))
+                    out.append(self._fact(tick, npc, "death", "died", cause="starvation"))
         elif before["hunger"] >= starve_at and state["hunger"] < starve_at:
             state["starving_since"] = -1
         elif state["hunger"] >= starve_at and state["starving_since"] < 0:
@@ -183,8 +184,7 @@ class Simulator:
             if not npc.get("hostile"):
                 patch["hostile"] = 1
                 state["condition"] = "暴怒"
-                out.append(self._event(tick, npc, "conflict",
-                                       f"{npc['name']}的怒气再也压不住，向附近的人扑了上去"))
+                out.append(self._fact(tick, npc, "conflict", "turned_hostile", cause="anger"))
 
         # --- hostility cools down: anger decays, and an NPC that has calmed
         #     down (or been healed) stops treating the player as an enemy
@@ -194,24 +194,22 @@ class Simulator:
                     and grudge_age >= int(self.rules.get("hostility_cool_hours", 168)):
                 patch["hostile"] = 0
                 state["grudge_tick"] = -10 ** 9
-                out.append(self._event(tick, npc, "sim",
-                                       f"{npc['name']}的怒气消了，不再主动动手"))
+                out.append(self._fact(tick, npc, "sim", "calmed_down"))
             elif state["anger"] < 45.0 and grudge_age >= 24 * 30:
                 patch["hostile"] = 0
-                out.append(self._event(tick, npc, "sim",
-                                       f"{npc['name']}不再记恨那件事了"))
+                out.append(self._fact(tick, npc, "sim", "grudge_faded"))
 
         # --- collapse / resolve ----------------------------------------------
         if npc.get("alive", 1) and state["fatigue"] >= 95.0 and state["condition"] != "昏睡":
-            state["condition"] = "昏睡"
-            out.append(self._event(tick, npc, "sim", f"{npc['name']}撑不住了，就地昏睡过去"))
-        elif state["condition"] == "昏睡" and state["fatigue"] < 60.0 and state["hunger"] < 60.0:
+            state["condition"] = "sleeping"
+            out.append(self._fact(tick, npc, "sim", "collapsed", cause="fatigue"))
+        elif state["condition"] == "sleeping" and state["fatigue"] < 60.0 and state["hunger"] < 60.0:
             state["condition"] = ""
 
         if (npc.get("alive", 1) and state["morale"] <= 15.0
-                and "动摇" not in state.get("warned", [])):
-            state.setdefault("warned", []).append("动摇")
-            out.append(self._event(tick, npc, "sim", f"{npc['name']}的信念开始动摇"))
+                and "demoralized" not in state.get("warned", [])):
+            state.setdefault("warned", []).append("demoralized")
+            out.append(self._fact(tick, npc, "sim", "demoralized", morale=state["morale"]))
 
         # --- write back -------------------------------------------------------
         mood = derive_mood(state, hp, int(npc["hp_max"]), tick,
@@ -246,7 +244,7 @@ class Simulator:
             state["morale"] = min(100.0, state["morale"] + 10.0)
             state["meal_tick"] = tick
             self.store.destroy_object(target["id"], tick=tick, desc="被吃剩下的残渣。")
-            return self._event(tick, npc, "sim", f"{npc['name']}吃掉了{target['name']}")
+            return self._fact(tick, npc, "sim", "ate", target=target["name"], target_id=target["id"])
         return None
 
     # ---------------------------------------------------------------- objects
@@ -259,10 +257,15 @@ class Simulator:
             created = obj.get("created_tick")
             age = tick - (tick if created is None else int(created))
             if obj.get("kind") in FIRE_KINDS and age >= burnout:
-                self.store.destroy_object(obj["id"], tick=tick, desc="只剩一摊冷透的灰烬。")
+                self.store.destroy_object(obj["id"], tick=tick)
+                self.store.add_event(self.world_id, tick, 3, None, obj["x"], obj["y"],
+                                     "decay", "", {"action": "burned_out", "actor": obj["name"],
+                                                   "actor_id": obj["id"]}, source="engine")
             elif obj.get("kind") in FOOD_KINDS and age >= spoil:
-                self.store.update_object(obj["id"], kind="rot", desc="已经腐败变质，散发恶臭。",
-                                         updated_tick=tick)
+                self.store.update_object(obj["id"], kind="rot", updated_tick=tick)
+                self.store.add_event(self.world_id, tick, 3, None, obj["x"], obj["y"],
+                                     "decay", "", {"action": "spoiled", "actor": obj["name"],
+                                                   "actor_id": obj["id"]}, source="engine")
 
     def _decay_relations(self, tick: int, hours: int) -> None:
         """Feelings fade: closed-form, one step per whole week since last touch."""
@@ -285,11 +288,14 @@ class Simulator:
                 (new_value, tick, rel["id"]))
 
     # ----------------------------------------------------------------- helper
-    def _event(self, tick: int, npc: dict, kind: str, text: str) -> dict:
+    def _fact(self, tick: int, npc: dict, kind: str, action: str, **fields) -> dict:
+        """Emit a structured fact.  No prose: the model narrates it later."""
+        data = {"action": action, "actor": npc["name"], "actor_id": npc["id"], **fields}
         eid = self.store.add_event(self.world_id, tick, 3, npc.get("node_id"),
-                                   npc["x"], npc["y"], kind, text[:200])
-        return {"id": eid, "tick": tick, "lod": 3, "kind": kind, "summary": text,
-                "x": npc["x"], "y": npc["y"], "node_id": npc.get("node_id"), "sim": True}
+                                   npc["x"], npc["y"], kind, "", data, source="engine")
+        return {"id": eid, "tick": tick, "lod": 3, "kind": kind, "summary": "",
+                "data": data, "x": npc["x"], "y": npc["y"],
+                "node_id": npc.get("node_id"), "sim": True, "source": "engine"}
 
 
 def sim_digest(npc: dict, tick: int) -> str:

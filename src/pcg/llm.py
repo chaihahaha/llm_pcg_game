@@ -455,6 +455,18 @@ class MockBackend:
                         {"op": "event", "kind": "discovery", "text": "玩家在附近搜寻了一番。"}],
         }
 
+    def _t_narrate(self, messages, seed) -> dict:
+        """Test double: renders the given facts, invents nothing."""
+        lines = []
+        for idx, raw in re.findall(r"^(\d+): (\{.*\})$", self._text(messages), re.M):
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            body = " ".join(f"{k}={v}" for k, v in data.items() if k != "action")
+            lines.append({"i": int(idx), "text": f"[{data.get('action')}] {body}".strip()[:120]})
+        return {"lines": lines}
+
     def _t_flavor(self, messages, seed) -> dict:
         return {"text": pick(["你的攻击擦过它的肩，溅起一线尘土。",
                               "钝响之后，它踉跄半步，獠牙上挂着草屑。",

@@ -144,8 +144,9 @@ class WorldManager:
                 value=int(_field(rel, "value", "score", default=0) or 0),
                 note=str(_field(rel, "note", "reason", "desc", default=""))[:160], tick=0,
             )
-        self.store.add_event(self.world_id, 0, LOD_WORLD, None, 0, 0, "genesis",
-                             f"世界「{name}」于{era}成形：" + summary[:80])
+        self.store.add_event(self.world_id, 0, LOD_WORLD, None, 0, 0, "genesis", "",
+                             {"action": "world_created", "name": name, "era": era},
+                             source="engine")
         self.store.commit()
         return self.store.get_world(self.world_id)
 
@@ -222,7 +223,8 @@ class WorldManager:
                                name, summary, data, parent["id"], tick=tick)
         node = self.store.get_node(self.world_id, lod, nx, ny)
         self.store.add_event(self.world_id, tick, lod, node["id"], nx + size // 2, ny + size // 2,
-                             "generation", f"生成{LOD_NAMES[lod]}「{name}」")
+                             "generation", "", {"action": "generated", "lod": lod, "name": name},
+                             source="engine")
         if lod == LOD_CHUNK:
             self._materialize_chunk(node)
         self.store.commit()

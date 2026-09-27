@@ -158,13 +158,13 @@ def record_aggression(store: Store, world_id: int, attacker: str, npc: dict, dam
     sim["morale"] = max(0.0, float(sim.get("morale", 50.0)) - 10.0)
     sim["grudge_tick"] = tick
     state["sim"] = sim
-    state["last"] = f"被{attacker}砍伤（-{damage}），怒火中烧。"
+    state["last"] = {"action": "attacked", "by": attacker, "damage": damage}
     patch: dict = {"hostile": 1, "state": state, "updated_tick": tick}
     if not npc.get("alive", 1):
         patch["alive"] = 0
     store.update_npc(npc["id"], **patch)
     store.add_memory(world_id, npc["id"], tick, "grudge",
-                     f"{attacker}袭击了我（-{damage} 点血）。我记住了。", about=attacker)
+                     f"action=attacked attacker={attacker} damage={damage}", about=attacker)
     store.upsert_relation(world_id, "npc", npc["name"], "player", attacker,
                           kind="死敌", value=-5, note=f"被{attacker}砍伤", tick=tick)
     store.prune_memories(npc["id"], keep=24)
@@ -277,19 +277,28 @@ def witness_violence(store: Store, world_id: int, killer: str, victim: dict, tic
             sim["anger"] = min(100.0, float(sim.get("anger", 0)) + 30.0)
             sim["morale"] = max(0.0, float(sim.get("morale", 50)) - 10.0)
             patch["hostile"] = 1
-            note = f"{killer}杀了{victim['name']}，而我和他有交情。"
-            text = f"{killer}杀了{victim['name']}。我亲眼看见，这事没完。"
-            reactions.append(f"{other['name']}目睹{killer}杀了他的熟人，转为敌对")
+            note = {"action": "witnessed_kill", "killer": killer, "victim": victim["name"],
+                    "stance": "hostile"}
+            text = (f"action=witnessed_kill killer={killer} victim={victim['name']} "
+                    f"relation=friend")
+            reactions.append({"actor": other["name"], "action": "turned_hostile",
+                              "cause": "witnessed_kill", "victim": victim["name"]})
         elif value < 0:
             sim["morale"] = min(100.0, float(sim.get("morale", 50)) + 8.0)
-            note = f"{victim['name']}死了，我不难过。"
-            text = f"{victim['name']}终于死了，我早就盼着这一天。"
-            reactions.append(f"{other['name']}对{victim['name']}的死幸灾乐祸")
+            note = {"action": "witnessed_kill", "killer": killer, "victim": victim["name"],
+                    "stance": "pleased"}
+            text = (f"action=witnessed_kill killer={killer} victim={victim['name']} "
+                    f"relation=rival")
+            reactions.append({"actor": other["name"], "action": "morale_gain",
+                              "cause": "rival_died", "victim": victim["name"]})
         else:
             sim["anger"] = min(100.0, float(sim.get("anger", 0)) + 10.0)
-            note = f"{killer}在我眼前杀了人。"
-            text = f"{killer}在我面前杀了{victim['name']}。这样的人得离远点。"
-            reactions.append(f"{other['name']}目睹了{killer}杀人，心生戒备")
+            note = {"action": "witnessed_kill", "killer": killer, "victim": victim["name"],
+                    "stance": "wary"}
+            text = (f"action=witnessed_kill killer={killer} victim={victim['name']} "
+                    f"relation=stranger")
+            reactions.append({"actor": other["name"], "action": "wary",
+                              "cause": "witnessed_kill", "victim": victim["name"]})
         state["sim"] = sim
         state["last"] = note
         patch["state"] = state
@@ -298,7 +307,9 @@ def witness_violence(store: Store, world_id: int, killer: str, victim: dict, tic
         store.add_memory(world_id, other["id"], tick, "fact", text, about=killer)
         store.prune_memories(other["id"], keep=24)
         store.add_event(world_id, tick, 3, other.get("node_id"), other["x"], other["y"],
-                        "conflict", f"{other['name']}目睹{killer}杀死{victim['name']}")
+                        "conflict", "", {"action": "witnessed_kill", "actor": other["name"],
+                                         "actor_id": other["id"], "killer": killer,
+                                         "victim": victim["name"]}, source="engine")
     store.commit()
     return reactions
 
@@ -334,7 +345,8 @@ def attack(store: Store, world_id: int, player: Player, npc: dict, tick: int,
     if killed:
         store.update_npc(npc["id"], hp=0, alive=0, updated_tick=tick)
         store.add_memory(world_id, npc["id"], tick, "grudge",
-                         f"{player.data.get('name','你')}杀死了我。", about=player.data.get("name", ""))
+                         f"action=killed_me killer={player.data.get('name','旅人')}",
+                         about=player.data.get("name", ""))
         log.append(f"{npc['name']} 倒下了。")
         xp = 5 + hash_int("xp", npc["id"], mod=8)
         log.extend(player.gain_xp(xp))
@@ -343,10 +355,12 @@ def attack(store: Store, world_id: int, player: Player, npc: dict, tick: int,
             store.update_player(world_id, gold=int(player.data["gold"]) + gold)
             player.refresh()
             log.append(f"你搜到了 {gold} 枚硬币。")
-        store.add_event(world_id, tick, 3, npc.get("node_id"), npc["x"], npc["y"], "combat",
-                        f"玩家击败了{npc['name']}（{npc.get('role','')}）")
-        for line in witness_violence(store, world_id, player.data.get("name", "你"), npc, tick):
-            log.append("※ " + line)
+        store.add_event(world_id, tick, 3, npc.get("node_id"), npc["x"], npc["y"], "combat", "",
+                        {"action": "killed", "killer": player.data.get("name", "旅人"),
+                         "victim": npc["name"], "victim_id": npc["id"]}, source="engine")
+        for r in witness_violence(store, world_id, player.data.get("name", "你"), npc, tick):
+            # mechanical feedback only; the model narrates the history later
+            log.append(f"※ {r['actor']}：{r['action']}（{r['cause']}）")
     else:
         store.update_npc(npc["id"], hp=npc_hp, updated_tick=tick)
         record_aggression(store, world_id, player.data.get("name", "你"), npc, dmg, tick)

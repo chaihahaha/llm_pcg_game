@@ -408,8 +408,10 @@ class TestContinuity(unittest.TestCase):
         oid = self.store.add_object(self.wm.world_id, 5, 5, "rock", "巨岩", "一块巨岩。")
         self.store.destroy_object(oid, tick=48)
         row = self.store.get_object(oid)
-        self.assertIn("残迹", row["name"], "a ruin must not keep the intact thing's name")
+        # no authored wording is stored; the model re-describes the ruin
         self.assertEqual(row["kind"], "ruin")
+        self.assertTrue(row["state"].get("destroyed"))
+        self.assertEqual(row["state"].get("was_name"), "巨岩")
 
         # ruins stay visible on the 16x16 view (as rubble), and are walkable
         self.store.create_player(self.wm.world_id, "旅人", 5, 6, 30, 5, 2)

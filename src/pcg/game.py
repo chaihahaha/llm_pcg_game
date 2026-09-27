@@ -612,8 +612,11 @@ class Game:
         lines: List[str] = []
         if note:
             lines.append(note)
+        if events and cfg_get(self.cfg, "narration.enabled", True):
+            self.narrator.narrate_pending(limit=int(cfg_get(self.cfg, "narration.batch", 12)))
         for ev in events[:6]:
-            lines.append(f"※ {ev['summary']}")
+            fresh = self.store.get_event(int(ev["id"])) if ev.get("id") else None
+            lines.append("※ " + render.format_event(fresh or ev))
         if self.auto_story and self.narrator.current_quest() is None:
             q = self.narrator.maybe_new_story(self.player)
             if q:
@@ -666,6 +669,8 @@ class Game:
 
     def _show_journal(self, n: int) -> None:
         assert self.player is not None
+        if cfg_get(self.cfg, "narration.enabled", True):
+            self.narrator.narrate_pending(limit=int(cfg_get(self.cfg, "narration.batch", 12)))
         rows = self.store.recent_events(self.world_id, limit=n)
         if not rows:
             print("还没有任何记录。")
@@ -673,7 +678,7 @@ class Game:
         for ev in reversed(rows):
             day, hour = ev["tick"] // 24 + 1, ev["tick"] % 24
             lod = {0: "世界", 1: "区域", 2: "子区域", 3: "地块"}.get(ev["lod"], "?")
-            print(f"[第{day}天{hour:02d}时·{lod}] {ev['summary']}")
+            print(f"[第{day}天{hour:02d}时·{lod}] {render.format_event(ev)}")
 
     def _show_world(self) -> None:
         world = self.store.get_world(self.world_id)
