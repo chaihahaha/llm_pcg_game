@@ -6,7 +6,7 @@ recent events/dialogue.  Long-term memory lives in SQLite, not in the prompt.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from . import prompts
 from .config import cfg_get
@@ -112,6 +112,31 @@ class Narrator:
             lines.append(f"- [{m['kind']}]{about} {m['text']}")
         return "\n".join(lines)
 
+    # A handicap/faculty that must constrain what an NPC can possibly perceive.
+    # It is inferred from the stored traits and, for older saves that predate
+    # the field, from the name/role/personality text itself.
+    SENSORY_HINTS = {
+        "blind": (("盲", "失明", "眼瞎", "无视"), "你是盲人：看不见任何东西，不可能知道别人是否在看你、"
+                                              "不可能描述颜色、光线、面貌等视觉细节；只凭听觉、嗅觉、触觉推断。"),
+        "deaf": (("聋", "耳背"), "你是聋人：听不见声音，不要描述听到的内容。"),
+        "mute": (("哑", "失语"), "你无法说话：只能在纸上写、比划或让人代读。"),
+        "lame": (("跛", "瘸"), "你腿脚不便：不能奔跑、跳跃或逃跑。"),
+        "one_eye": (("独眼", "单眼"), "你只有一只眼：视野受限，看不到侧后方的东西。"),
+    }
+
+    def npc_constraints(self, npc: dict) -> List[str]:
+        traits = list((npc.get("state") or {}).get("traits") or [])
+        blob = " ".join([npc.get("name", ""), npc.get("role", ""), npc.get("personality", ""),
+                         " ".join(str(t) for t in traits)])
+        out: List[str] = []
+        for key, (hints, rule) in self.SENSORY_HINTS.items():
+            if any(h in blob for h in hints) and rule not in out:
+                out.append(rule)
+        if not out:
+            return out
+        out.append("凡与上述限制冲突的事情，你做不到；承认做不到，不要假装能看见/听见。")
+        return out
+
     def stance_digest(self, npc: dict) -> str:
         """How this NPC feels about the player, spelled out as a constraint.
 
@@ -170,7 +195,8 @@ class Narrator:
             memories=self.npc_memory_digest(npc),
             relations=self.npc_relation_digest(npc),
             npc_history=self.npc_history_digest(npc),
-            stance=self.stance_digest(npc))
+            stance=self.stance_digest(npc),
+            constraints="；".join(self.npc_constraints(npc)))
         msgs = prompts.build(self.wm.world_bible(), text)
         data = self.llm.json(msgs, task="dialogue", default={})
         reply = str(data.get("reply") or "……").strip()

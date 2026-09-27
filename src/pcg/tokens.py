@@ -19,6 +19,9 @@ _CJK = re.compile(r"[\u2e80-\u9fff\u3000-\u303f\uff00-\uffef]")
 _ASCII = re.compile(r"[A-Za-z0-9]")
 _MARKER_TOKENS = 3  # chat template overhead per message
 _SURROGATES = re.compile("[\ud800-\udfff]")
+# replacement char, zero-width and control junk that has no place in a command
+_JUNK = re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f"
+                   "\u200b-\u200f\u2028\u2029\ufeff\ufffd]")
 
 
 def sanitize_text(text: str) -> str:
@@ -34,9 +37,12 @@ def sanitize_text(text: str) -> str:
     """
     if not text:
         return text
-    if not _SURROGATES.search(text):
-        return text
-    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    if _SURROGATES.search(text):
+        text = text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    # Drop the junk entirely.  Leaving a U+FFFD in place would be worse than
+    # dropping it: a stray byte before "talk" used to turn the command into
+    # "�talk", which silently fell through to the free-form action branch.
+    return _JUNK.sub("", text)
 
 
 def estimate_tokens(text: str) -> int:

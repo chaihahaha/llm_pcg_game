@@ -119,7 +119,8 @@ def chunk_task(seed: int, zone: Dict[str, Any], cx: int, cy: int, size: int) -> 
         '{"terrain":"地形名","x":8,"y":0,"w":8,"h":9}],'
         '"features":[{"x":0,"y":0,"kind":"rock|ruin|plant|arcane|water|building","name":"名称","desc":"描述(15-35字)"}],'
         '"npcs":[{"x":0,"y":0,"name":"人名","race":"民族","role":"身份","personality":"性格",'
-        '"appearance":"稳定可复用的外貌特征(15-30字)"}],'
+        '"appearance":"稳定可复用的外貌特征(15-30字)",'
+        '"traits":["残障或体质特征，如 盲/聋/哑/跛/独眼/老人/孩童，可为空"]}],'
         '"relations":[{"a":"人名","b":"另一个人名或国名","kind":"盟友|敌对|亲属|债主|师徒|雇主|同乡",'
         '"value":-5到5,"note":"关系由来(10-25字)"}],'
         '"terrain_names":{"用到的地形字符":"本地叫法(2-6字)"}}\n'
@@ -233,7 +234,7 @@ def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
 def dialogue_task(seed: int, npc: Dict[str, Any], world_brief: str, place: str,
                   local_events: str, history: str, player_line: str, quest: str,
                   memories: str = "", relations: str = "", npc_history: str = "",
-                  stance: str = "") -> str:
+                  stance: str = "", constraints: str = "") -> str:
     return (
         f"[[TASK:dialogue]][[NPC:{npc.get('name','')}]][[SEED:{seed}]]\n"
         f"你扮演 NPC「{npc.get('name','')}」，{npc.get('race','')}，{npc.get('role','')}，"
@@ -248,12 +249,16 @@ def dialogue_task(seed: int, npc: Dict[str, Any], world_brief: str, place: str,
         f"你记得的事（这是你的长期记忆，必须与之一致，不得遗忘或否认）：{memories or '（暂无）'}\n"
         f"你的人际关系（必须保持一致，可流露态度）：{relations or '（暂无）'}\n"
         + (f"你对玩家的态度（必须严格遵守）：{stance}\n" if stance else "")
+        + (f"你的身体条件（不可违反的硬约束）：{constraints}\n" if constraints else "")
         + f"你们之前的对话：\n{history or '（初次见面）'}\n"
         f"玩家说：{player_line}\n"
         f"玩家当前任务：{quest or '暂无'}\n"
         "用 NPC 的口吻回答（1-3 句，符合身份、性格与当地见闻，可以夹带线索或提出请求）。"
         "绝不能与上述记忆、亲历之事或先前对话矛盾；不要编造未记录的外貌特征，"
         "不要给出与记录不符的人数/伤亡数字；若玩家问到你不知道的事，就承认不知道。"
+        "★ 你只能谈论【本档案】里真实发生过的事。不得虚构玩家做过什么、看过什么方向、"
+        "说过什么话、去过哪里；如果你不知道，就说不知道或反问。\n"
+        "★ 不要说破你不知道的信息（例如未曾发生的事件、别人的内心）。\n"
         "若态度是敌视/厌恶，你不可能与玩家寒暄或帮忙；回答只能是威胁、咒骂、驱赶，"
         "或直接动手（action=attack）。输出 JSON："
         '{"reply":"NPC说的话","mood":"回答后NPC的情绪","action":"none|quest|trade|attack|info",'

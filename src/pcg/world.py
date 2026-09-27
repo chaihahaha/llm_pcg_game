@@ -317,6 +317,10 @@ class WorldManager:
             "rows": rows,
             "weather": str(data.get("weather", ""))[:20] or "晴",
             "features": self._clean_features(data.get("features"), size),
+            # NB: every field the model produced must be carried through.  This
+            # normalisation used to whitelist a few keys and silently dropped
+            # `appearance` and `traits`, so blindness/one-eye never reached the
+            # database and the NPC could not be held to its own description.
             "npcs": [{
                 "x": self._clamp_int(n.get("x"), 0, size - 1),
                 "y": self._clamp_int(n.get("y"), 0, size - 1),
@@ -324,6 +328,9 @@ class WorldManager:
                 "race": str(n.get("race", ""))[:16],
                 "role": str(n.get("role", ""))[:20],
                 "personality": str(n.get("personality", ""))[:60],
+                "appearance": str(_field(n, "appearance", "look", default=""))[:80],
+                "traits": [str(t)[:8] for t in
+                           (_field(n, "traits", "disabilities", default=[]) or [])][:4],
             } for n in (data.get("npcs") or [])[: self.max_npcs_per_chunk] if isinstance(n, dict)],
             "parent_zone": parent.get("name", ""),
         }
@@ -369,6 +376,7 @@ class WorldManager:
                 personality=str(n.get("personality", "")),
                 appearance=str(_field(n, "appearance", "look", "features", default=""))[:80],
                 node_id=node_id, tick=tick,
+                state={"traits": [str(t)[:8] for t in (n.get("traits") or [])][:4]},
             )
 
         # relationships declared with this chunk

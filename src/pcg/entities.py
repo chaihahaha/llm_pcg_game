@@ -188,6 +188,30 @@ def can_talk(store: Store, world_id: int, npc: dict) -> Tuple[bool, str]:
     return True, ""
 
 
+def match_npc_name(store: Store, world_id: int, token: str) -> Tuple[Optional[str], List[str]]:
+    """Resolve a shorthand to a full NPC name.
+
+    Players type `talk 盲` for 盲眼祭司 塞拉斯.  Exact matches win; otherwise a
+    unique prefix/substring wins; an ambiguous token returns the candidates so
+    the caller can ask which one was meant instead of guessing.
+    """
+    token = (token or "").strip()
+    if not token:
+        return None, []
+    names = [n["name"] for n in store.list_npcs(world_id, alive_only=False)]
+    if token in names:
+        return token, []
+    partial = [n for n in names if n.startswith(token) or token in n or n.endswith(token)]
+    if len(partial) == 1:
+        return partial[0], []
+    if len(partial) > 1:
+        return None, partial
+    by_initial = [n for n in names if n and n[0] == token[0]]
+    if len(by_initial) == 1:
+        return by_initial[0], []
+    return None, by_initial
+
+
 def find_npc(store: Store, world_id: int, name: str, x: int, y: int, radius: int = 2,
              include_dead: bool = True) -> Optional[dict]:
     """Locate a target for talk/attack.

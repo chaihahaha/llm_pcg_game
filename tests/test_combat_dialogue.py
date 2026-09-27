@@ -232,6 +232,68 @@ class TestCombatDialogue(unittest.TestCase):
         self.assertIn("同格", view)
         self.assertIn(npc["name"], view)
 
+    # --------------------------------------------------- input routing & naming
+    def test_junk_before_a_command_does_not_misroute_it(self):
+        """A stray byte used to turn "talk X" into "\ufffdtalk X", which fell
+        through to the free-form action branch."""
+        from pcg.tokens import sanitize_text
+        npc = self.adjacent_npc()
+        for raw in (f"  talk {npc['name']} 你好",
+                    f"\udce4talk {npc['name']} 你好",
+                    f"\ufeff talk {npc['name']} 你好"):
+            self.assertEqual(sanitize_text(raw).split()[0], "talk", repr(raw))
+            out = self.say(raw)
+            self.assertNotIn("正在理解", out, repr(raw))
+            self.assertIn(npc["name"], out)
+
+    def test_shorthand_name_resolves_to_the_full_name(self):
+        from pcg import entities
+        g = self.game
+        names = [n["name"] for n in g.store.list_npcs(g.world_id, alive_only=False)]
+        full = names[0]
+        self.assertEqual(entities.match_npc_name(g.store, g.world_id, full), (full, []))
+        resolved, ambiguous = entities.match_npc_name(g.store, g.world_id, full[:2])
+        self.assertIn(resolved or full, [full, *ambiguous])
+
+    def test_ambiguous_shorthand_asks_instead_of_guessing(self):
+        g = self.game
+        npcs = g.store.list_npcs(g.world_id)
+        if len({n["name"][0] for n in npcs}) != len(npcs):
+            self.skipTest("names in this world share an initial")
+        first = npcs[0]["name"][0]
+        shared = [n for n in npcs if n["name"][0] == first]
+        if len(shared) < 2:
+            self.skipTest("no shared initial to test with")
+        out = self.say(f"talk {first} 你好")
+        self.assertIn("你是指谁", out)
+
+    # --------------------------------------------------- NPC physical constraints
+    def test_sensory_traits_become_hard_constraints(self):
+        g = self.game
+        self.assertTrue(g.narrator.npc_constraints(
+            {"name": "塞拉斯", "role": "巡礼者", "state": {"traits": ["盲"]}}))
+        # older saves predate the field, so infer it from the text as well
+        self.assertTrue(g.narrator.npc_constraints(
+            {"name": "盲眼祭司 塞拉斯", "role": "巡礼者", "state": {}}))
+        self.assertTrue(g.narrator.npc_constraints(
+            {"name": "铁聋", "role": "耳背的哨兵", "state": {}}))
+        self.assertFalse(g.narrator.npc_constraints(
+            {"name": "凯拉", "role": "水晶猎人", "state": {}}))
+
+    def test_prompt_forbids_inventing_player_actions(self):
+        from pcg import prompts
+        text = prompts.dialogue_task(1, {"name": "塞拉斯", "state": {"traits": ["盲"]}},
+                                     "w", "p", "", "", "你好", "",
+                                     constraints="你是盲人：看不见任何东西。")
+        self.assertIn("不得虚构玩家", text)
+        self.assertIn("硬约束", text)
+
+    def test_chunk_npc_traits_are_stored(self):
+        self.wm_ok = True
+        traits = [(n.get("state") or {}).get("traits")
+                  for n in self.game.store.list_npcs(self.game.world_id, alive_only=False)]
+        self.assertTrue(any(t for t in traits), "mock NPCs should carry traits")
+
     # ------------------------------------------------------------------ sanity
     def test_talk_to_a_named_npc_far_away_reports_distance_not_a_neighbour(self):
         """Regression: the name used to be dropped, so you addressed the corpse

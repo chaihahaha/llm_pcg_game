@@ -478,10 +478,12 @@ class Game:
             # NPCs silently dropped the name and made you address the corpse
             # lying next to you instead of the person you asked for.
             candidate = tokens[0]
-            if self.store.find_npc_by_name(self.world_id, candidate) or \
-                    any(n["name"] == candidate
-                        for n in self.store.list_npcs(self.world_id, alive_only=False)):
-                name = candidate
+            resolved, ambiguous = entities.match_npc_name(self.store, self.world_id, candidate)
+            if ambiguous and len(ambiguous) > 1:
+                print("你是指谁？" + "、".join(ambiguous))
+                return
+            if resolved:
+                name = resolved
                 line = tokens[1] if len(tokens) > 1 else ""
         npc = self._npc_target(name, verb="交谈")
         if not npc:
