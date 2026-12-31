@@ -41,8 +41,22 @@ DEFAULT_SIM: Dict[str, float] = {
 
 EMPTY_VALUES = {"", "无", "none", "null", "n/a", "-", "未知"}
 
-FOOD_KINDS = {"food", "crop", "meat", "ration", "plant"}
+FOOD_KINDS = {"food", "crop", "meat", "ration"}
+PLANT_KINDS = {"plant"}
+# Only real food spoils; a plant is alive and must not turn into "rot".
+SPOIL_KINDS = {"food", "meat", "ration"}
 FIRE_KINDS = {"fire", "campfire", "flame", "brazier"}
+FORAGE_TERRAIN = {"grass", "tall_grass", "farm", "forest", "swamp"}
+FOOD_RELIEF = 60.0
+FORAGE_PLANT_RELIEF = 40.0
+FORAGE_TERRAIN_RELIEF = 20.0
+MORALE_STRESS_HUNGER = 65.0
+MORALE_STRESS_FATIGUE = 80.0
+
+# canonical condition names (stored in state["sim"]["condition"])
+COND_SLEEPING = "sleeping"
+COND_ENRAGED = "enraged"
+COND_LABELS = {COND_SLEEPING: "昏睡", COND_ENRAGED: "暴怒"}
 
 # Mood is a *computed state enum*, not prose: the model is the one that phrases
 # it.  Keys are stable identifiers so nothing in the engine authors world text.
@@ -54,6 +68,66 @@ MOOD_BY_STATE = (
     ("despairing", lambda s, hp, mx: s["morale"] <= 25),
     ("glad", lambda s, hp, mx: s["morale"] >= 75),
 )
+
+MOOD_LABELS = {
+    "calm": "平静", "glad": "喜悦", "angry": "愤怒", "hungry": "饥饿",
+    "weary": "疲惫", "weak": "虚弱", "despairing": "绝望", "wary": "警惕",
+    "anxious": "焦虑", "determined": "坚定", "relieved": "安心",
+}
+_MOOD_ALIASES = {
+    "calm": ("calm", "neutral", "平静", "冷静", "平和", "淡然", "中立", "普通", "正常"),
+    "glad": ("glad", "happy", "pleased", "喜悦", "高兴", "开心", "愉快", "欣喜", "兴奋"),
+    "angry": ("angry", "furious", "enraged", "愤怒", "生气", "恼怒", "暴怒", "怒"),
+    "hungry": ("hungry", "starving", "饥饿", "饿"),
+    "weary": ("weary", "tired", "exhausted", "疲惫", "疲倦", "劳累", "困倦", "精疲力尽"),
+    "weak": ("weak", "injured", "虚弱", "衰弱", "无力", "受伤"),
+    "despairing": ("despairing", "hopeless", "sad", "绝望", "沮丧", "悲伤", "消沉"),
+    "wary": ("wary", "suspicious", "cautious", "警惕", "警觉", "戒备", "谨慎"),
+    "anxious": ("anxious", "worried", "nervous", "焦虑", "不安", "担忧", "紧张"),
+    "determined": ("determined", "resolute", "坚定", "决意", "果断", "坚毅"),
+    "relieved": ("relieved", "安心", "放松", "释然", "如释重负"),
+}
+_MOOD_LOOKUP: Dict[str, str] = {}
+for _canon, _aliases in _MOOD_ALIASES.items():
+    for _a in _aliases:
+        _MOOD_LOOKUP[_a] = _canon
+
+
+def normalize_mood(value: Any) -> Optional[str]:
+    """Map a model-authored mood onto the canonical enum, or None if unknown.
+
+    ``"wary_exhausted"`` or ``"若有所思"`` are not moods the renderer knows how
+    to show, so they are rejected at the storage boundary instead of leaking
+    English/compound labels into the UI.
+    """
+    if value is None:
+        return None
+    raw = str(value).strip().lower().replace("-", "_").replace(" ", "_")
+    if not raw or raw in EMPTY_VALUES:
+        return None
+    if raw in _MOOD_LOOKUP:
+        return _MOOD_LOOKUP[raw]
+    if raw in MOOD_LABELS:
+        return raw
+    # try the first segment of a compound ("wary_exhausted" -> "wary" is still
+    # ambiguous, so only exact single tokens or Chinese aliases are accepted)
+    return _MOOD_LOOKUP.get(raw)
+
+
+def mood_label(mood: Any) -> str:
+    """Chinese display label for a stored mood (canonical or legacy)."""
+    if mood is None:
+        return ""
+    raw = str(mood).strip()
+    if not raw:
+        return ""
+    canon = normalize_mood(raw)
+    return MOOD_LABELS.get(canon, raw[:16]) if canon else raw[:16]
+
+
+def condition_label(cond: Any) -> str:
+    raw = str(cond or "").strip()
+    return COND_LABELS.get(raw, raw)
 
 
 def sim_state(npc: Dict[str, Any]) -> Dict[str, Any]:
@@ -67,6 +141,7 @@ def sim_state(npc: Dict[str, Any]) -> Dict[str, Any]:
     if stored:
         state = dict(DEFAULT_SIM)
         state.update(stored)
+        state["warned"] = list(state.get("warned") or [])
         return state
     key = npc.get("id") or npc.get("name") or 0
     return {
@@ -124,12 +199,39 @@ class Simulator:
         out: List[dict] = []
         state = sim_state(npc)
         before = {k: float(state[k]) for k in FIELDS}
-        rates = {k: float(self.rules.get(f"{k}_rate", 0.0) or 0.0) for k in FIELDS}
+        rates = {k: max(0.0, self._num(self.rules.get(f"{k}_rate", 0.0))) for k in FIELDS}
 
-        state["hunger"] = min(100.0, before["hunger"] + rates["hunger"] * dt / 24.0)
-        state["fatigue"] = min(100.0, before["fatigue"] + rates["fatigue"] * dt / 24.0)
+        collapse_at = self._clamp(self.rules.get("collapse_at", 95.0), 1.0, 100.0)
+        wake_at = self._clamp(self.rules.get("wake_at", 60.0), 0.0, collapse_at)
+        sleep_rate = max(0.0, self._num(self.rules.get("sleep_recovery_rate", 15.0)))
+        morale_up = max(0.0, self._num(self.rules.get("morale_recover_rate", 5.0)))
+        eat_at = self._num(self.rules.get("eat_at", 65.0))
+        starve_at = self._num(self.rules.get("starve_at", 90.0))
+        alive = bool(npc.get("alive", 1))
+        hp = int(npc["hp"])
+        start_sleeping = str(state.get("condition") or "") == COND_SLEEPING
+
+        # --- fatigue: climbs while awake, recovers while asleep.  Closed-form
+        #     piecewise integration so a 240h jump costs the same as a 1h one.
+        fatigue, end_sleeping = self._integrate_fatigue(
+            before["fatigue"], dt, start_sleeping, rates["fatigue"],
+            sleep_rate, collapse_at, wake_at)
+        state["fatigue"] = fatigue
+
+        # --- hunger: linear climb with meal events at interpolated crossings
+        hunger, starving_hours, meal_morale = self._integrate_hunger(
+            npc, state, before["hunger"], dt, tick, px, py, rates["hunger"],
+            eat_at, starve_at, out)
+        state["hunger"] = hunger
+
+        # --- morale: drops only under real stress, otherwise slowly recovers
+        stressed = hunger >= MORALE_STRESS_HUNGER or fatigue >= MORALE_STRESS_FATIGUE
+        if stressed:
+            morale = before["morale"] - rates["morale"] * dt / 24.0
+        else:
+            morale = before["morale"] + morale_up * dt / 24.0
+        state["morale"] = max(0.0, min(100.0, morale + meal_morale))
         state["anger"] = max(0.0, before["anger"] - rates["anger"] * dt / 24.0)
-        state["morale"] = max(0.0, min(100.0, before["morale"] - rates["morale"] * dt / 24.0))
 
         # --- the LLM's fantasy intervention point, per NPC, per step ----------
         hooked = self.rules.call("sim_npc", {
@@ -142,6 +244,7 @@ class Simulator:
             for key in FIELDS:
                 if isinstance(hooked.get(key), (int, float)):
                     state[key] = max(0.0, min(100.0, float(hooked[key])))
+            # hook mood stays verbatim: it is model-authored flavour, not enum
             mood_override = str(hooked.get("mood", "")).strip()[:16]
             if mood_override and mood_override.lower() not in EMPTY_VALUES:
                 state["mood_override"] = mood_override
@@ -151,44 +254,58 @@ class Simulator:
             if hooked.get("goal"):
                 state["goal"] = str(hooked["goal"])[:40]
 
-        hp = int(npc["hp"])
+        state["fatigue"] = max(0.0, min(100.0, float(state["fatigue"])))
+        state["hunger"] = max(0.0, min(100.0, float(state["hunger"])))
+        fatigue = state["fatigue"]
         patch: Dict[str, Any] = {}
 
-        # --- starvation: HP loss only for the part of the window spent starving
-        starve_at = float(self.rules.get("starve_at", 90.0))
-        if state["hunger"] >= starve_at and dt > 0:
-            span = max(1e-6, state["hunger"] - before["hunger"])
-            frac = 1.0 if before["hunger"] >= starve_at else (state["hunger"] - starve_at) / span
-            loss = int(float(self.rules.get("starve_hp_loss", 1.0)) * (dt * frac) / 6.0)
-            if loss > 0:
-                hp = max(0, hp - loss)
-                patch["hp"] = hp
-                if hp == 0 and npc["alive"]:
-                    patch["alive"] = 0
-                    patch["status"] = "死亡"
-                    out.append(self._fact(tick, npc, "death", "died", cause="starvation"))
-        elif before["hunger"] >= starve_at and state["hunger"] < starve_at:
-            state["starving_since"] = -1
-        elif state["hunger"] >= starve_at and state["starving_since"] < 0:
-            state["starving_since"] = tick
+        # --- sleep transitions: one `collapsed` per episode, one `recovered`
+        final_sleeping = bool(end_sleeping)
+        if fatigue >= collapse_at:
+            final_sleeping = True
+        elif fatigue < wake_at:
+            final_sleeping = False
+        if not alive:
+            final_sleeping = start_sleeping
+        if alive:
+            if final_sleeping and not start_sleeping:
+                state["condition"] = COND_SLEEPING
+                out.append(self._fact(tick, npc, "sim", "collapsed", cause="fatigue"))
+            elif start_sleeping and not final_sleeping:
+                if state.get("condition") == COND_SLEEPING:
+                    state["condition"] = ""
+                out.append(self._fact(tick, npc, "sim", "recovered", cause="rest"))
+            elif not final_sleeping and state.get("condition") == COND_SLEEPING:
+                state["condition"] = ""
 
-        # --- eat: deterministic foraging for the nearest food -----------------
-        if state["hunger"] >= float(self.rules.get("eat_at", 65.0)) and npc.get("alive", 1):
-            ate = self._try_eat(npc, state, tick, px, py)
-            if ate:
-                out.append(ate)
+        # --- starvation: HP loss only for the time spent above starve_at
+        if starving_hours > 0:
+            if int(state.get("starving_since", -1)) < 0:
+                state["starving_since"] = tick
+            if alive:
+                loss = int(self._num(self.rules.get("starve_hp_loss", 1.0)) * starving_hours / 6.0)
+                if loss > 0:
+                    hp = max(0, hp - loss)
+                    patch["hp"] = hp
+                    if hp == 0:
+                        patch["alive"] = 0
+                        patch["status"] = "死亡"
+                        alive = False
+                        out.append(self._fact(tick, npc, "death", "died", cause="starvation"))
+        else:
+            state["starving_since"] = -1
 
         # --- violence: anger + a distrusted neighbour -------------------------
-        if (npc.get("alive", 1) and state["anger"] >= float(self.rules.get("anger_attack_at", 70.0))
+        if (alive and state["anger"] >= float(self.rules.get("anger_attack_at", 70.0))
                 and (abs(npc["x"] - px) + abs(npc["y"] - py)) <= 1):
             if not npc.get("hostile"):
                 patch["hostile"] = 1
-                state["condition"] = "暴怒"
+                state["condition"] = COND_ENRAGED
                 out.append(self._fact(tick, npc, "conflict", "turned_hostile", cause="anger"))
 
         # --- hostility cools down: anger decays, and an NPC that has calmed
         #     down (or been healed) stops treating the player as an enemy
-        if npc.get("hostile") and npc.get("alive", 1):
+        if npc.get("hostile") and alive:
             grudge_age = tick - int(state.get("grudge_tick", -10 ** 9))
             if state["anger"] <= 20.0 and hp >= max(1, int(npc["hp_max"]) // 2) \
                     and grudge_age >= int(self.rules.get("hostility_cool_hours", 168)):
@@ -198,18 +315,18 @@ class Simulator:
             elif state["anger"] < 45.0 and grudge_age >= 24 * 30:
                 patch["hostile"] = 0
                 out.append(self._fact(tick, npc, "sim", "grudge_faded"))
+            if state.get("condition") == COND_ENRAGED:
+                state["condition"] = ""
 
-        # --- collapse / resolve ----------------------------------------------
-        if npc.get("alive", 1) and state["fatigue"] >= 95.0 and state["condition"] != "昏睡":
-            state["condition"] = "sleeping"
-            out.append(self._fact(tick, npc, "sim", "collapsed", cause="fatigue"))
-        elif state["condition"] == "sleeping" and state["fatigue"] < 60.0 and state["hunger"] < 60.0:
-            state["condition"] = ""
-
-        if (npc.get("alive", 1) and state["morale"] <= 15.0
-                and "demoralized" not in state.get("warned", [])):
-            state.setdefault("warned", []).append("demoralized")
-            out.append(self._fact(tick, npc, "sim", "demoralized", morale=state["morale"]))
+        # --- despair: warn once per episode, reset when morale recovers ------
+        warned = list(state.get("warned") or [])
+        if alive and state["morale"] <= 15.0:
+            if "demoralized" not in warned:
+                warned.append("demoralized")
+                out.append(self._fact(tick, npc, "sim", "demoralized", morale=state["morale"]))
+        elif state["morale"] > 30.0 and "demoralized" in warned:
+            warned = [w for w in warned if w != "demoralized"]
+        state["warned"] = warned
 
         # --- write back -------------------------------------------------------
         mood = derive_mood(state, hp, int(npc["hp_max"]), tick,
@@ -226,25 +343,228 @@ class Simulator:
             self.store.update_npc(npc["id"], **patch)
         return out
 
+    @staticmethod
+    def _num(value: Any) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @classmethod
+    def _clamp(cls, value: Any, lo: float, hi: float) -> float:
+        return max(lo, min(hi, cls._num(value)))
+
+    @staticmethod
+    def _starving_hours(t0: float, h0: float, t1: float, h1: float, threshold: float) -> float:
+        """Hours of [t0, t1] spent at or above the starving threshold."""
+        span = t1 - t0
+        if span <= 0:
+            return 0.0
+        if h0 >= threshold and h1 >= threshold:
+            return span
+        if h0 <= threshold and h1 <= threshold:
+            return 0.0
+        if h1 > h0:
+            return span * (h1 - threshold) / (h1 - h0)
+        return span * (h0 - threshold) / (h0 - h1)
+
+    def _integrate_fatigue(self, start: float, dt: float, sleeping: bool,
+                           rate_day: float, sleep_rate_day: float,
+                           collapse_at: float, wake_at: float):
+        """Exact piecewise fatigue evolution: climb awake, recover asleep."""
+        f = max(0.0, min(100.0, float(start)))
+        t = 0.0
+        asleep = bool(sleeping)
+        awake = max(0.0, float(rate_day)) / 24.0
+        rest = max(0.0, float(sleep_rate_day)) / 24.0
+        for _ in range(4000):
+            if t >= dt - 1e-9:
+                break
+            if asleep:
+                if f <= wake_at:
+                    asleep = False
+                    continue
+                if rest <= 0:
+                    break
+                need = (f - wake_at) / rest
+                if need <= dt - t + 1e-9:
+                    t += need
+                    f = wake_at
+                    asleep = False
+                else:
+                    f -= rest * (dt - t)
+                    t = dt
+                    break
+            else:
+                if f >= collapse_at:
+                    asleep = True
+                    continue
+                if awake <= 0:
+                    break
+                need = (collapse_at - f) / awake
+                if need <= dt - t + 1e-9:
+                    t += need
+                    f = collapse_at
+                    asleep = True
+                else:
+                    f += awake * (dt - t)
+                    t = dt
+                    break
+        return max(0.0, min(100.0, f)), asleep
+
+    def _integrate_hunger(self, npc: dict, state: Dict[str, Any], start: float,
+                          dt: float, tick: int, px: int, py: int, rate_day: float,
+                          eat_at: float, starve_at: float, out: List[dict]):
+        """Linear hunger climb with meal events at the interpolated crossings.
+
+        ``eat_at >= 100`` disables eating entirely (used by starvation tests and
+        by worlds that rule hunger away).  When a meal attempt only *moves* the
+        NPC closer (one tile per hour), the loop keeps trying; when there is
+        nothing to eat, hunger simply keeps climbing.
+        """
+        start_tick = tick - dt
+        per_hour = max(0.0, float(rate_day)) / 24.0
+        h = max(0.0, min(100.0, float(start)))
+        t = 0.0
+        starving = 0.0
+        morale_bonus = 0.0
+        can_eat = bool(npc.get("alive", 1)) and eat_at < 100.0 and per_hour > 0
+        guard = 0
+        while can_eat and guard < 200:
+            guard += 1
+            if h < eat_at:
+                need = (eat_at - h) / per_hour
+                if t + need > dt + 1e-9:
+                    break
+                t_new = t + need
+                starving += self._starving_hours(t, h, t_new, eat_at, starve_at)
+                t, h = t_new, eat_at
+            meal_tick = int(round(start_tick + t))
+            old_pos = (int(npc["x"]), int(npc["y"]))
+            res = self._try_eat(npc, state, meal_tick, px, py)
+            if res:
+                relief = float(res.get("relief", 0.0))
+                h = max(0.0, h - relief)
+                morale_bonus += float(res.get("morale", 0.0))
+                if res.get("fact"):
+                    out.append(res["fact"])
+                continue
+            moved = (int(npc["x"]), int(npc["y"])) != old_pos
+            if moved and t + 1.0 <= dt + 1e-9:
+                t_new = t + 1.0
+                h_new = min(100.0, h + per_hour)
+                starving += self._starving_hours(t, h, t_new, h_new, starve_at)
+                t, h = t_new, h_new
+                continue
+            # nothing reachable to eat: no relief, hunger keeps climbing
+            break
+        final = min(100.0, h + per_hour * max(0.0, dt - t))
+        starving += self._starving_hours(t, h, dt, final, starve_at)
+        return final, starving, morale_bonus
+
+    def _can_npc_step(self, npc: dict, nx: int, ny: int) -> bool:
+        from .terrain import is_solid
+        tile = self.store.get_tile(self.world_id, nx, ny)
+        if tile is None:
+            return False
+        terrain = str(tile.get("terrain") or "grass")
+        base = not is_solid(terrain)
+        if self.rules is not None:
+            base = self.rules.is_terrain_passable(terrain, base)
+        if not base:
+            return False
+        for obj in self.store.objects_at(self.world_id, nx, ny):
+            if obj.get("solid"):
+                return False
+        for other in self.store.npcs_at(self.world_id, nx, ny):
+            if other["id"] != npc.get("id"):
+                return False
+        return True
+
+    def _step_toward_food(self, npc: dict, target: dict, tick: int,
+                          px: int, py: int) -> Optional[tuple]:
+        """Move at most one tile toward food without stepping on anything solid."""
+        cx, cy = int(npc["x"]), int(npc["y"])
+        tx, ty = int(target["x"]), int(target["y"])
+        cur_d = abs(tx - cx) + abs(ty - cy)
+        best = None
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                nx, ny = cx + dx, cy + dy
+                d = abs(tx - nx) + abs(ty - ny)
+                if d < 1:
+                    continue                      # never stand on the food tile
+                if d > cur_d:
+                    continue                      # sidestep only: never drift away
+                if (nx, ny) == (px, py):
+                    continue                      # never stand on the player
+                if not self._can_npc_step(npc, nx, ny):
+                    continue
+                key = (0 if d < cur_d else 1, abs(dx) + abs(dy), d)
+                if best is None or key < best[0]:
+                    best = (key, nx, ny)
+        if best is None:
+            return None
+        _, nx, ny = best
+        npc["x"], npc["y"] = nx, ny
+        self.store.update_npc(npc["id"], x=nx, y=ny, updated_tick=tick)
+        return nx, ny
+
     def _try_eat(self, npc: dict, state: Dict[str, Any], tick: int,
                  px: int, py: int) -> Optional[dict]:
-        """Walk one step toward the nearest food and consume it."""
+        """Eat the nearest food, or forage from plants / wild terrain.
+
+        Returns ``{"relief", "morale", "fact"}`` or None.  The NPC stops on a
+        neighbouring tile instead of standing on top of the food, and never
+        walks through solid terrain, solid objects, the player or another NPC.
+        """
         foods = [o for o in self.store.objects_near(self.world_id, npc["x"], npc["y"], 4, limit=12)
                  if o.get("kind") in FOOD_KINDS]
-        if not foods:
-            return None
-        target = min(foods, key=lambda o: abs(o["x"] - npc["x"]) + abs(o["y"] - npc["y"]))
-        dx = (target["x"] > npc["x"]) - (target["x"] < npc["x"])
-        dy = (target["y"] > npc["y"]) - (target["y"] < npc["y"])
-        nx, ny = npc["x"] + dx, npc["y"] + dy
-        if (nx, ny) != (px, py):      # never stand on the player
-            self.store.update_npc(npc["id"], x=nx, y=ny, updated_tick=tick)
-        if abs(target["x"] - npc["x"]) + abs(target["y"] - npc["y"]) <= 1:
-            state["hunger"] = max(0.0, state["hunger"] - 60.0)
-            state["morale"] = min(100.0, state["morale"] + 10.0)
+        if foods:
+            target = min(foods, key=lambda o: abs(o["x"] - npc["x"]) + abs(o["y"] - npc["y"]))
+            dist = abs(target["x"] - npc["x"]) + abs(target["y"] - npc["y"])
+            if dist > 1:
+                if self._step_toward_food(npc, target, tick, px, py) is None:
+                    return None
+                dist = abs(target["x"] - npc["x"]) + abs(target["y"] - npc["y"])
+                if dist > 1:
+                    return None
             state["meal_tick"] = tick
             self.store.destroy_object(target["id"], tick=tick, desc="被吃剩下的残渣。")
-            return self._fact(tick, npc, "sim", "ate", target=target["name"], target_id=target["id"])
+            fact = self._fact(tick, npc, "sim", "ate",
+                              target=target["name"], target_id=target["id"])
+            return {"relief": FOOD_RELIEF, "morale": 10.0, "fact": fact}
+        return self._forage(npc, state, tick)
+
+    def _forage(self, npc: dict, state: Dict[str, Any], tick: int) -> Optional[dict]:
+        """Deterministic fallback: nobody should starve in a field of grass."""
+        rate = max(0.0, self._num(self.rules.get("forage_rate", 1.0)))
+        if rate <= 0:
+            return None
+        radius = int(self._clamp(self.rules.get("forage_radius", 5), 0, 12))
+        plants = [o for o in self.store.objects_near(self.world_id, npc["x"], npc["y"],
+                                                     radius, limit=16)
+                  if o.get("kind") in PLANT_KINDS]
+        if plants:
+            target = min(plants, key=lambda o: abs(o["x"] - npc["x"]) + abs(o["y"] - npc["y"]))
+            relief = FORAGE_PLANT_RELIEF * rate
+            if relief <= 0:
+                return None
+            state["meal_tick"] = tick
+            fact = self._fact(tick, npc, "sim", "foraged",
+                              target=target["name"], target_id=target["id"])
+            return {"relief": relief, "morale": 2.0, "fact": fact}
+        tile = self.store.get_tile(self.world_id, int(npc["x"]), int(npc["y"])) or {}
+        terrain = str(tile.get("terrain") or "")
+        if terrain in FORAGE_TERRAIN:
+            relief = FORAGE_TERRAIN_RELIEF * rate
+            if relief <= 0:
+                return None
+            state["meal_tick"] = tick
+            fact = self._fact(tick, npc, "sim", "foraged", terrain=terrain)
+            return {"relief": relief, "morale": 1.0, "fact": fact}
         return None
 
     # ---------------------------------------------------------------- objects
@@ -261,7 +581,7 @@ class Simulator:
                 self.store.add_event(self.world_id, tick, 3, None, obj["x"], obj["y"],
                                      "decay", "", {"action": "burned_out", "actor": obj["name"],
                                                    "actor_id": obj["id"]}, source="engine")
-            elif obj.get("kind") in FOOD_KINDS and age >= spoil:
+            elif obj.get("kind") in SPOIL_KINDS and age >= spoil:
                 self.store.update_object(obj["id"], kind="rot", updated_tick=tick)
                 self.store.add_event(self.world_id, tick, 3, None, obj["x"], obj["y"],
                                      "decay", "", {"action": "spoiled", "actor": obj["name"],
@@ -301,5 +621,8 @@ class Simulator:
 def sim_digest(npc: dict, tick: int) -> str:
     """Compact numeric view the LLM narrates from."""
     s = sim_state(npc)
+    cond = condition_label(s.get("condition"))
+    mood = mood_label(derive_mood(s, int(npc.get("hp") or 0),
+                                  int(npc.get("hp_max") or 1), tick))
     return (f"饥饿{s['hunger']:.0f} 疲惫{s['fatigue']:.0f} 愤怒{s['anger']:.0f} "
-            f"士气{s['morale']:.0f}" + (f" 处境{s['condition']}" if s.get("condition") else ""))
+            f"士气{s['morale']:.0f} 心情{mood}" + (f" 处境{cond}" if cond else ""))

@@ -183,7 +183,7 @@ class TestFreeformActions(unittest.TestCase):
     def test_learned_action_replays_without_new_llm_call(self):
         self.run_line("我要向下挖一口竖井")
         calls = self.game.llm.stats["calls"]
-        out = self.run_line("dig")            # exact name -> replay, no round-trip
+        out = self.run_line("do dig")         # explicit `do <name>` -> replay, no round-trip
         self.assertIn("复用已学会的动作", out)
         self.assertEqual(self.game.llm.stats["calls"], calls,
                          "replaying a stored action must not spend an LLM call")

@@ -21,6 +21,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import prompts
 from .config import cfg_get
 from .db import Store
+from .genres import (
+    looks_like_terrain_labels,
+    normalize_glossary,
+    normalize_touchstones,
+    resolve_genre,
+    sanitize_world_style,
+    validate_world_style,
+)
 from .llm import LLMClient
 from .rng import fbm, hash_int, jitter, weighted_pick
 from .terrain import (
@@ -93,15 +101,45 @@ class WorldManager:
         self.max_npcs_per_chunk = int(cfg_get(cfg, "world.max_npcs_per_chunk", 3))
 
     # ------------------------------------------------------------------ world
-    def create(self, seed: Optional[int] = None, hint: str = "") -> Dict[str, Any]:
+    def create(self, seed: Optional[int] = None, hint: str = "",
+               genre: Optional[str] = None) -> Dict[str, Any]:
         seed = int(seed if seed is not None else cfg_get(self.cfg, "world.seed", 1))
-        msgs = prompts.build("", prompts.world_task(seed, hint))
-        data = self.llm.json(msgs, task="world", max_tokens=1800, temperature=0.9, default={})
+        raw_genre = genre if genre not in (None, "") else cfg_get(self.cfg, "world.genre", "frontier")
+        genre_key, preset = resolve_genre(raw_genre, seed, logger=self.logger)
+        data: Dict[str, Any] = {}
+        feedback: Any = ""
+        issues: List[str] = []
+        # One retry with explicit reasons (F-53); then sanitize bounds.
+        for attempt in range(2):
+            msgs = prompts.build(
+                "", prompts.world_task(seed, hint, genre=genre_key, feedback=feedback))
+            data = self.llm.json(msgs, task="world", max_tokens=1800,
+                                 temperature=0.9, default={})
+            issues = validate_world_style(data, preset)
+            if not issues:
+                break
+            if self.logger:
+                self.logger.warning("世界风格校验未通过(第 %d 次): %s",
+                                    attempt + 1, "；".join(issues[:4]))
+            feedback = issues if attempt == 0 else ""
+        style = sanitize_world_style(data if isinstance(data, dict) else {}, preset)
+        if issues:
+            merged = dict(data) if isinstance(data, dict) else {}
+            merged.update(style)
+            remaining = validate_world_style(merged, preset)
+            if self.logger:
+                self.logger.info("世界风格已按规则收敛：剩余问题 %d 条", len(remaining))
 
         name = str(_field(data, "name", "world_name", "title", default="无名之地"))[:24]
         era = str(_field(data, "era", "epoch", "age", default="黎明纪"))[:24]
         summary = str(_field(data, "summary", "overview", "description", default=""))
         world_data = {
+            "genre": genre_key,
+            "premise": style["premise"],
+            "glossary": style["glossary"],
+            "touchstones": style["touchstones"],
+            "tension": style["tension"],
+            "player_hook": style["player_hook"],
             "cosmology": str(_field(data, "cosmology", "creation", "origin")),
             "magic_system": str(_field(data, "magic_system", "magic", "magic_rules")),
             "tech_baseline": str(_field(data, "tech_baseline", "tech", "technology")),
@@ -155,7 +193,24 @@ class WorldManager:
         w = self.store.get_world(world_id)
         if not w:
             raise ValueError(f"world {world_id} not found")
+        self._migrate_legacy_glossary(w)
         return w
+
+    def _migrate_legacy_glossary(self, world: Optional[dict] = None) -> None:
+        """Old saves kept terrain symbol labels under ``data.glossary``."""
+        world = world or self.store.get_world(self.world_id)
+        if not world:
+            return
+        data = dict(world.get("data") or {})
+        raw = data.get("glossary")
+        if looks_like_terrain_labels(raw):
+            labels = dict(data.get("terrain_labels") or {})
+            labels.update({str(k): str(v) for k, v in raw.items()})
+            data["terrain_labels"] = labels
+            data["glossary"] = {}
+            self.store.update_world(self.world_id, data=data)
+            self.store.commit()
+            world["data"] = data
 
     def world_node(self) -> dict:
         node = self.store.get_node(self.world_id, LOD_WORLD, 0, 0)
@@ -166,8 +221,20 @@ class WorldManager:
     def glossary(self) -> Dict[str, str]:
         """Local names the model invented for terrain codes, e.g. {'s': '硫磺沙脊'}."""
         world = self.store.get_world(self.world_id) or {}
-        raw = (world.get("data") or {}).get("glossary") or {}
+        data = world.get("data") or {}
+        raw = data.get("terrain_labels")
+        if not isinstance(raw, dict):
+            legacy = data.get("glossary")
+            raw = legacy if looks_like_terrain_labels(legacy) else {}
         return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+    def lore_glossary(self) -> Dict[str, str]:
+        """Concept glossary shared by prompts (F-51), never terrain labels."""
+        world = self.store.get_world(self.world_id) or {}
+        raw = (world.get("data") or {}).get("glossary")
+        if looks_like_terrain_labels(raw):
+            return {}
+        return normalize_glossary(raw)
 
     def merge_glossary(self, names) -> None:
         """Record the model's wording for terrain codes so the legend can explain them."""
@@ -175,7 +242,14 @@ class WorldManager:
             return
         world = self.store.get_world(self.world_id) or {}
         data = dict(world.get("data") or {})
-        glossary = dict(data.get("glossary") or {})
+        legacy = data.get("glossary")
+        if looks_like_terrain_labels(legacy):
+            # migrate old saves so new concept terms keep this slot
+            merged_old = dict(data.get("terrain_labels") or {})
+            merged_old.update({str(k): str(v) for k, v in legacy.items()})
+            data["terrain_labels"] = merged_old
+            data["glossary"] = {}
+        glossary = dict(data.get("terrain_labels") or {})
         changed = False
         for key, value in list(names.items())[:24]:
             label = str(value).strip()[:12]
@@ -187,7 +261,7 @@ class WorldManager:
                 glossary[code] = label
                 changed = True
         if changed:
-            data["glossary"] = glossary
+            data["terrain_labels"] = glossary
             self.store.update_world(self.world_id, data=data)
             self.store.commit()
 
@@ -303,7 +377,10 @@ class WorldManager:
         seed = int(self.store.get_world(self.world_id)["seed"])
         msgs = prompts.build(self.world_bible(), prompts.chunk_task(seed, parent, nx, ny, size))
         data = self.llm.json(msgs, task="chunk", max_tokens=1100, temperature=0.65, default={})
-        name = f"地块 {nx},{ny}"
+        # F-16: the model authors the place name; coordinates are a fallback only.
+        name = str(_field(data, "name", "place_name", "chunk_name", "title", default="")).strip()[:8]
+        if not name or name.startswith("地块") or "," in name:
+            name = f"地块 {nx},{ny}"
         summary = str(_field(data, "summary", "overview",
                              default=f"{parent.get('name','')}的一部分"))
         patches = _field(data, "patches", "regions", "areas", "tiles_layout", default=None)
@@ -419,10 +496,13 @@ class WorldManager:
         """Nearest walkable, unoccupied tile inside this chunk (ring search)."""
         occupied = occupied or set()
 
+        player = self.store.get_player(self.world_id) or {}
+        player_xy = (int(player.get("x", -9999)), int(player.get("y", -9999))) if player else None
+
         def walkable(x: int, y: int) -> bool:
             if not (ox <= x < ox + size and oy <= y < oy + size):
                 return False
-            if (x, y) in occupied:
+            if (x, y) in occupied or (player_xy and (x, y) == player_xy):
                 return False
             tile = self.store.get_tile(self.world_id, x, y)
             if tile is None or is_solid(tile["terrain"]):
@@ -649,6 +729,8 @@ class WorldManager:
             if is_solid(t["terrain"]):
                 return False
             if any(o.get("solid") for o in self.store.objects_at(self.world_id, x, y)):
+                return False
+            if self.store.npcs_at(self.world_id, x, y):
                 return False
             return True
 

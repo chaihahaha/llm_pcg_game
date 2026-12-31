@@ -23,6 +23,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from .config import cfg_get
+from .genres import get_genre
 from .rng import hash_int, pick
 from .tokens import estimate_messages, estimate_tokens
 
@@ -34,6 +35,74 @@ except Exception:  # pragma: no cover
 
 class LLMError(RuntimeError):
     pass
+
+
+class ToolsUnsupported(LLMError):
+    """The backend cannot handle native tool calling; callers fall back to JSON."""
+
+
+class ChatResponse:
+    """Normalized chat completion.
+
+    Backends historically returned ``(content, finish_reason)`` and existing
+    tests/callers still unpack two values.  ``__iter__`` keeps that contract
+    alive while exposing parsed ``tool_calls`` to new callers.
+    """
+
+    __slots__ = ("content", "tool_calls", "finish_reason")
+
+    def __init__(self, content: str = "", tool_calls: Optional[List[dict]] = None,
+                 finish_reason: str = ""):
+        self.content = content or ""
+        self.tool_calls = list(tool_calls or [])
+        self.finish_reason = str(finish_reason or "")
+
+    def __iter__(self):
+        yield self.content
+        yield self.finish_reason
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {"content": self.content, "tool_calls": self.tool_calls,
+                "finish_reason": self.finish_reason}
+
+
+def _parse_tool_calls(raw_calls: Any) -> List[dict]:
+    """Normalize OpenAI ``tool_calls`` entries into plain dicts."""
+    out: List[dict] = []
+    if not isinstance(raw_calls, list):
+        return out
+    for i, tc in enumerate(raw_calls):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or tc.get("name") or "").strip()
+        if not name:
+            continue
+        raw_args = fn.get("arguments", tc.get("arguments"))
+        args: Any = {}
+        if isinstance(raw_args, dict):
+            args = raw_args
+        elif isinstance(raw_args, str):
+            text = raw_args.strip()
+            if text:
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed = parse_json_loose(text)
+                if isinstance(parsed, dict):
+                    args = parsed
+                elif parsed is not None:
+                    args = {"value": parsed}
+                else:
+                    args = {"_raw": text[:500]}
+        if not isinstance(args, dict):
+            args = {}
+        out.append({
+            "id": str(tc.get("id") or f"call_{i + 1}"),
+            "name": name,
+            "arguments": args,
+        })
+    return out
 
 
 # --------------------------------------------------------------------------- json repair
@@ -99,7 +168,8 @@ class _HTTPBackend:
         self.enable_thinking = bool(cfg_get(cfg, "llm.enable_thinking", False))
 
     def chat(self, messages: List[dict], max_tokens: int, temperature: float,
-             json_mode: bool) -> tuple[str, str]:
+             json_mode: bool, tools: Optional[List[dict]] = None,
+             tool_choice: Optional[Any] = None) -> ChatResponse:
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -107,8 +177,15 @@ class _HTTPBackend:
             "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
         }
-        if json_mode:
+        # JSON mode constrains the whole message to an object; when tools are
+        # attached the narrative lives in free-text ``content`` plus structured
+        # tool calls, so the two modes are mutually exclusive.
+        if json_mode and not tools:
             payload["response_format"] = {"type": "json_object"}
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
@@ -125,11 +202,19 @@ class _HTTPBackend:
         choices = body.get("choices") or []
         if not choices:
             raise LLMError(f"empty choices: {str(body)[:300]}")
-        msg = choices[0].get("message") or {}
+        choice = choices[0]
+        msg = choice.get("message") or {}
+        tool_calls = _parse_tool_calls(msg.get("tool_calls"))
+        legacy = msg.get("function_call")
+        if not tool_calls and isinstance(legacy, dict):
+            tool_calls = _parse_tool_calls([{"id": "call_1", "function": legacy}])
         content = msg.get("content") or ""
-        if not content.strip() and msg.get("reasoning_content"):
+        if not content.strip() and not tool_calls and msg.get("reasoning_content"):
             content = msg["reasoning_content"]
-        return content, str(choices[0].get("finish_reason") or "")
+        finish = str(choice.get("finish_reason") or "")
+        if tool_calls and not finish:
+            finish = "tool_calls"
+        return ChatResponse(content, tool_calls, finish)
 
     def ping(self) -> bool:
         try:
@@ -155,13 +240,155 @@ class MockBackend:
     """Deterministic stand-in for the LLM.  Never touches the network."""
 
     def chat(self, messages: List[dict], max_tokens: int, temperature: float,
-             json_mode: bool) -> tuple[str, str]:
+             json_mode: bool, tools: Optional[List[dict]] = None,
+             tool_choice: Optional[Any] = None) -> ChatResponse:
         task = self._task(messages)
         seed = self._seed(messages)
-        return json.dumps(self._gen(task, messages, seed), ensure_ascii=False), "stop"
+        if tools:
+            content, calls = self._gen_tools(task, messages, seed, tools)
+            finish = "tool_calls" if calls else "stop"
+            return ChatResponse(content, calls, finish)
+        return ChatResponse(json.dumps(self._gen(task, messages, seed), ensure_ascii=False),
+                            [], "stop")
 
     def ping(self) -> bool:
         return True
+
+    @staticmethod
+    def _tool_names(tools: List[dict]) -> set:
+        names = set()
+        for item in tools or []:
+            fn = item.get("function") if isinstance(item, dict) else None
+            if isinstance(fn, dict) and fn.get("name"):
+                names.add(str(fn["name"]))
+        return names
+
+    def _gen_tools(self, task: str, messages: List[dict], seed: int,
+                   tools: List[dict]) -> tuple[str, List[dict]]:
+        """Mirror the JSON fixtures as native tool calls.
+
+        The JSON generator stays the single source of truth, so old/new paths
+        can be compared for isomorphism (F-44).
+        """
+        data = self._gen(task, messages, seed)
+        available = self._tool_names(tools)
+        calls: List[dict] = []
+
+        def add(name: str, args: dict) -> None:
+            if name in available:
+                calls.append({"id": f"call_{len(calls) + 1}", "name": name,
+                              "arguments": args})
+
+        if not isinstance(data, dict):
+            return json.dumps(data, ensure_ascii=False), []
+        if task == "action":
+            content = str(data.get("narrative") or "")
+            if not data.get("feasible", True):
+                return content, []
+            for eff in data.get("effects") or []:
+                if not isinstance(eff, dict):
+                    continue
+                op = str(eff.get("op") or "").strip()
+                args = {k: v for k, v in eff.items() if k != "op"}
+                if op in ("set_tile", "create_object", "destroy_object", "create_npc",
+                          "move_player", "set_npc"):
+                    add(op, args)
+                elif op in ("grant", "event", "set_weather", "damage_player",
+                            "heal_player", "damage_npc", "heal_npc", "memory", "relation"):
+                    add("world_misc", {"op": op, **args})
+            patch = data.get("patch")
+            if isinstance(patch, dict) and patch:
+                kind = str(patch.get("kind") or "").strip()
+                reason = str(patch.get("reason") or "")
+                if kind == "rule":
+                    val = patch.get("value")
+                    if isinstance(val, list):
+                        val = ",".join(str(x) for x in val)
+                    elif not isinstance(val, str):
+                        val = str(val)
+                    add("apply_rule", {"key": str(patch.get("key") or ""),
+                                       "value": val, "reason": reason})
+                elif kind == "code":
+                    add("apply_code", {"source": str(patch.get("source") or ""),
+                                       "reason": reason})
+                elif kind == "hook":
+                    expr = str(patch.get("expr") or "").strip()
+                    hook = str(patch.get("hook") or "")
+                    fn_src = expr if expr.startswith("lambda") else f"lambda ctx: ({expr})"
+                    add("apply_code", {"source": f'api["add_hook"]("{hook}", {fn_src})',
+                                       "reason": reason})
+            if data.get("cost_hours") is not None:
+                add("set_cost_hours", {"cost_hours": data.get("cost_hours")})
+            new_action = data.get("new_action")
+            if isinstance(new_action, dict) and new_action.get("name"):
+                args = {k: new_action.get(k) for k in
+                        ("name", "title", "description", "cost_hours")
+                        if new_action.get(k) is not None}
+                add("register_action", args)
+            return content, calls
+
+        if task.startswith("evolve_"):
+            report = {
+                "summary": str(data.get("summary") or ""),
+                "history": str(data.get("history") or ""),
+                "weather": str(data.get("weather") or ""),
+                "events": data.get("events") or [],
+            }
+            if data.get("era"):
+                report["era"] = str(data.get("era") or "")
+            add("report_evolution", report)
+            changes = data.get("changes") or []
+            if changes:
+                add("apply_changes", {"changes": changes})
+            return "", calls
+
+        if task == "dialogue":
+            content = str(data.get("reply") or "")
+            add("npc_reaction", {"mood": str(data.get("mood") or ""),
+                                 "action": str(data.get("action") or "none")})
+            for mem in data.get("memories") or []:
+                if isinstance(mem, dict) and mem.get("text"):
+                    add("remember", {
+                        "kind": str(mem.get("kind") or "fact"),
+                        "about": str(mem.get("about") or ""),
+                        "text": str(mem.get("text") or ""),
+                    })
+            for rel in data.get("relation_changes") or []:
+                if isinstance(rel, dict):
+                    add("update_relation", {
+                        "kind": str(rel.get("kind") or "中立"),
+                        "value": int(rel.get("value") or 0),
+                        "note": str(rel.get("note") or ""),
+                    })
+            if str(data.get("action") or "") == "quest":
+                ad = data.get("action_data") or {}
+                title = str(ad.get("quest_title") or "").strip()
+                if title:
+                    add("update_quest", {"title": title,
+                                         "summary": str(ad.get("quest_summary") or "")})
+            return content, calls
+
+        if task == "narrate":
+            for line in data.get("lines") or []:
+                if isinstance(line, dict):
+                    add("narrate_fact", {"fact_id": line.get("i"),
+                                         "text": str(line.get("text") or "")})
+            return "", calls
+
+        if task == "story":
+            add("propose_quest", {
+                "title": str(data.get("title") or ""),
+                "summary": str(data.get("summary") or ""),
+                "objective": str(data.get("objective") or ""),
+                "stakes": str(data.get("stakes") or ""),
+                "hint": str(data.get("hint") or ""),
+                "refs": data.get("refs") if isinstance(data.get("refs"), list) else [],
+                "ensure_entity": data.get("ensure_entity")
+                if isinstance(data.get("ensure_entity"), list) else [],
+            })
+            return "", calls
+
+        return json.dumps(data, ensure_ascii=False), calls
 
     # -- helpers
     @staticmethod
@@ -198,19 +425,162 @@ class MockBackend:
 
     # -- world tree
     def _t_world(self, messages, seed) -> dict:
-        names = ["翠环界", "双月之境", "灰烬大陆", "潮汐环带"]
-        magics = ["元素铭文：以矿物为媒介驱动元素", "魂潮：情绪可凝结为可塑能量",
-                  "星轨术：天象决定法术强度"]
+        """Genre-aware deterministic world fixture (F-50..F-54).
+
+        Each preset yields a distinct tone, familiar touchstones, bounded
+        concept glossary and nation names that reuse no shared root character.
+        """
+        genre = self._field(messages, "GENRE", "frontier")
+        table = {
+            "frontier": {
+                "names": ["青石界", "长河原", "杨柳渡", "麦陇原"],
+                "era": ["青禾纪", "麦熟纪", "铁犁纪"],
+                "nations": ["北岸国", "南坡国", "西陵国"],
+                "races": ["人族", "乡民", "山民"],
+                "govs": ["领主制", "教会共治", "边镇议会"],
+                "techs": ["铁器", "水磨", "马车"],
+                "magics": ["低魔", "神迹", "草药"],
+                "resources": [["小麦", "铁矿"], ["羊毛", "井盐"], ["木材", "铜矿"]],
+                "premises": ["边镇连年歉收，盐价飞涨，领主与教会互相推诿。",
+                             "北境三郡歉收，驿道税卡林立，商旅纷纷绕路。"],
+                "tensions": ["领主加征盐税，教会与商会各怀心思。",
+                             "岁贡难以为继，边镇与王都互相指责。"],
+                "hooks": ["你带着一车欠税的盐路过边镇，被税吏拦下。",
+                          "你受雇替领主送一封密信，收信人却已失踪。"],
+                "glossary": {"老石龛": "乡里供奉的无名石龛",
+                             "盐引": "官府发的食盐运销凭证"},
+                "cosmology": "乡民相信天时有常，祖先葬在山岗上看着后人耕作。",
+                "magic_system": "极少数神迹与草药偏方尚存，施术要付代价且无从复制。",
+                "tech_baseline": "铁器、马车、水磨与夯土城墙，无火药与蒸汽。",
+                "summary": "几个边镇围着商路与盐税勉强过活，普通人关心的是收成、税单和来年的集市。",
+            },
+            "folklore": {
+                "names": ["柳溪村", "杏花寨", "青瓦乡"],
+                "era": ["旧历末年", "立村百年", "谷雨年间"],
+                "nations": ["河湾寨", "西岭村", "南塘乡"],
+                "races": ["村民", "山民", "渔民"],
+                "govs": ["宗族长老", "乡约议事", "庙祝共管"],
+                "techs": ["铁农具", "纺车", "木船"],
+                "magics": ["禁忌", "托梦", "风水"],
+                "resources": [["稻米", "竹木"], ["茶叶", "桐油"], ["鱼虾", "莲藕"]],
+                "premises": ["村里古井夜夜作响，宗族与庙祝各执一词。",
+                             "连年大旱，宗祠祭田与庙会捐税闹得不可开交。"],
+                "tensions": ["族长与庙祝争夺祭田收益，年轻人想外出闯荡。",
+                             "旱情未解，乡约与船帮互相指责对方得罪了神灵。"],
+                "hooks": ["你回乡奔丧，却发现族谱上多了一个陌生的名字。",
+                          "你路过村子借宿，半夜被井里的响动惊醒。"],
+                "glossary": {"井娘娘": "古井里传闻显灵的乡土神",
+                             "乡约": "宗族议定并刻在祠堂的规矩"},
+                "cosmology": "乡民敬奉土地与祖先，相信山川草木都有灵性与禁忌。",
+                "magic_system": "托梦、禁忌与风水之说流传乡里，灵验与否全看代价与人心。",
+                "tech_baseline": "铁农具、纺车、木船与油灯，以农耕手作为主。",
+                "summary": "山村靠宗族与庙会维系人情，婚丧嫁娶与田产纠纷总伴着古怪传闻。",
+            },
+            "age_of_sail": {
+                "names": ["望海港", "白帆湾", "鲸歌港"],
+                "era": ["罗盘纪", "信风纪", "远航纪"],
+                "nations": ["东屿邦", "西沙港", "南礁国"],
+                "races": ["海民", "渔户", "船工"],
+                "govs": ["总督府", "商团议会", "船主会"],
+                "techs": ["帆船", "罗盘", "火绳枪"],
+                "magics": ["海神禁忌", "护身符", "怪谈"],
+                "resources": [["海盐", "干鱼"], ["香料", "珊瑚"], ["木材", "麻绳"]],
+                "premises": ["新总督加征船税，渔民与走私客暗中结盟。",
+                             "信风迟迟不至，港口粮价一日三涨，商帮开始囤货。"],
+                "tensions": ["船税翻倍，商帮与走私客都在试探新总督的底线。",
+                             "两艘宝船失踪，码头工会要求停航，总督却催着出海。"],
+                "hooks": ["你带着一张过期船契下船，身无分文还欠着船钱。",
+                          "你在港口替人看货，货主却在夜里失踪了。"],
+                "glossary": {"海神契": "渔民出海前立下的禁忌契约",
+                             "船引": "总督府发放的出海许可证"},
+                "cosmology": "船员相信海有主人，风暴与丰收都系于出海前的祭礼与契约。",
+                "magic_system": "海神禁忌与护身符在码头流传，鲜有可验证的法术。",
+                "tech_baseline": "风帆木船、罗盘、火绳枪与港口工场，无蒸汽铁甲舰。",
+                "summary": "港口靠航线、信风和船税运转，水手、商帮与总督府天天为钱和规矩扯皮。",
+            },
+            "industrial": {
+                "names": ["铁炉镇", "黑砂城", "煤河镇"],
+                "era": ["煤铁纪", "铁路纪", "炉火纪"],
+                "nations": ["北铁国", "南煤邦", "西砂国"],
+                "races": ["矿工", "农工", "炉工"],
+                "govs": ["矿主议会", "工厂委员会", "镇公所"],
+                "techs": ["蒸汽机", "铁路", "电报"],
+                "magics": ["无", "迷信", "旧日怪谈"],
+                "resources": [["煤炭", "铁矿"], ["铜锭", "焦炭"], ["棉花", "机械"]],
+                "premises": ["铁路修到矿镇，矿主压低工钱，工人酝酿罢工。",
+                             "煤价暴跌，矿主停发工钱，典当行却生意兴隆。"],
+                "tensions": ["矿主拖欠工钱，工会与护厂队对峙。",
+                             "铁路公司强征货场，镇公所两头敷衍，工人准备停工。"],
+                "hooks": ["你揣着同乡的欠条来到镇上的工厂找活干。",
+                          "你坐夜班火车下错站，只剩一张当票和几枚铜板。"],
+                "glossary": {"炉神": "矿工下井前祭拜的炉火之神",
+                             "工牌": "工厂记录的工人身份凭证"},
+                "cosmology": "矿工下井前仍会拜一拜炉火，但多数人只信手里的工钱和机器。",
+                "magic_system": "几乎没有魔法，只有矿工传说与旧日怪谈。",
+                "tech_baseline": "蒸汽机、铁路、电报与煤铁工厂，尚无电力普及。",
+                "summary": "工业城镇被汽笛、账簿与罢工搅动，普通人在工钱、工时和矿难之间讨生活。",
+            },
+            "eastern": {
+                "names": ["青溪县", "云渡州", "清河府"],
+                "era": ["承平年间", "景和年间", "丰平年间"],
+                "nations": ["东川国", "西溪国", "南陵国"],
+                "races": ["乡民", "山民", "水民"],
+                "govs": ["州衙", "帮会共治", "县衙"],
+                "techs": ["冷兵器", "马车", "楼船"],
+                "magics": ["内息", "轻功", "师门绝学"],
+                "resources": [["稻米", "蚕丝"], ["茶叶", "马匹"], ["铁矿", "瓷器"]],
+                "premises": ["驿道连出命案，镖局与县衙互相推诿，江湖传言四起。",
+                             "盐帮与县衙争夺渡口，茶马古道上的商队频频失窃。"],
+                "tensions": ["镖局与县衙互相推诿，江湖各派借命案争地盘。",
+                             "渡口抽成越涨越高，小商贩与帮会暗中较劲。"],
+                "hooks": ["你受师门之托押送一趟镖，刚进县就遇上了命案。",
+                          "你在茶棚听说书人讲起旧案，发现画影图形正是自己。"],
+                "glossary": {"内息": "武人调息运气的基础法门",
+                             "镖旗": "镖局行走江湖的凭证旗帜"},
+                "cosmology": "百姓敬天地君亲师，江湖人有自己的一套规矩与师徒传承。",
+                "magic_system": "内息与轻功靠苦练，武者仍是血肉之躯，不能飞天遁地。",
+                "tech_baseline": "冷兵器与手工业，铁器、马车、楼船和驿传。",
+                "summary": "州县城池与江湖门派交错，普通人靠手艺和规矩过活，命案与赋税总能掀起波澜。",
+            },
+            "post_ruin": {
+                "names": ["旧水塔", "铁皮镇", "三号站"],
+                "era": ["断供第七年", "旧历后三十年", "停水第十年"],
+                "nations": ["北站邦", "南湾邦", "东岗邦"],
+                "races": ["拾荒者", "水工", "机修工"],
+                "govs": ["配给站", "水塔议会", "巡逻队管委"],
+                "techs": ["旧机械", "简单电路", "手摇泵"],
+                "magics": ["无", "机器敬畏", "旧日怪谈"],
+                "resources": [["净水", "零件"], ["旧电池", "铁皮"], ["种子", "柴油"]],
+                "premises": ["净水配额被巡逻队克扣，拾荒者密谋夺回水塔。",
+                             "配给站宣布减半供粮，修理铺却悄悄囤起了旧零件。"],
+                "tensions": ["巡逻队克扣配额，拾荒者与修理铺暗中串联。",
+                             "水塔泵机又坏了，配给站与拾荒者为谁出零件争执不下。"],
+                "hooks": ["你拖着一只坏掉的净水壶来到水塔下讨生活。",
+                          "你在旧货摊买到一块还能用的电路板，立刻被人盯上。"],
+                "glossary": {"锈神": "拾荒者敬畏的旧机器之魂",
+                             "配给票": "领取净水和口粮的纸质凭证"},
+                "cosmology": "人们说不清旧世界怎么塌的，只敬畏还能转动的机器和干净的水。",
+                "magic_system": "几乎没有魔法，只有对旧机器的敬畏与怪谈。",
+                "tech_baseline": "旧时代机械与简单电路可修补使用，无法大规模制造。",
+                "summary": "聚居点围着水、电和零件过日子，普通人最怕的是配额被克扣和机器突然坏掉。",
+            },
+        }
+        fx = table.get(genre) or table["frontier"]
+        names = list(fx["nations"])
+        shift = hash_int(seed, "rot", mod=len(names))
+        names = names[shift:] + names[:shift]
+        era = pick(fx["era"], seed, "era") or fx["era"][0]
         nations = []
-        for i in range(3):
+        for i, nm in enumerate(names):
             nations.append({
-                "name": f"{_MOCK_GIVEN[i]}王国",
-                "race": pick(_MOCK_RACES, seed, "race", i),
-                "gov": pick(["君主制", "长老议会", "商团共和", "神权"], seed, "gov", i),
-                "tech": pick(["青铜", "铁器", "蒸汽萌芽", "符文机械"], seed, "tech", i),
-                "magic": pick(["低魔", "中魔", "高魔"], seed, "magic", i),
-                "resources": ["铁矿", "灵木", "盐"],
-                "summary": f"以{pick(['农耕','矿业','海运'], seed, 'eco', i)}为立国之本。",
+                "name": nm,
+                "race": fx["races"][i % len(fx["races"])],
+                "gov": fx["govs"][i % len(fx["govs"])],
+                "tech": fx["techs"][i % len(fx["techs"])],
+                "magic": fx["magics"][i % len(fx["magics"])],
+                "resources": list(fx["resources"][i % len(fx["resources"])]),
+                "summary": f"以{pick(['农耕','矿冶','海运','手工业','集市'], seed, 'eco', i)}为生，"
+                           "与邻邦既有往来也有摩擦。",
                 "capital_x": 100 + i * 160,
                 "capital_y": 90 + i * 140,
             })
@@ -221,16 +591,24 @@ class MockBackend:
                 "a": nations[i]["name"], "b": nations[j]["name"],
                 "kind": pick(["敌对", "盟友", "贸易", "冷战", "世仇"], seed, "rel", i),
                 "value": hash_int(seed, "v", i, mod=11) - 5,
-                "note": f"围绕{pick(['矿脉','水源','商路','圣地'], seed, 'rnote', i)}的长期争端。",
+                "note": f"围绕{pick(['水源','商路','税关','地界'], seed, 'rnote', i)}的长期争执。",
             })
+        glossary = fx["glossary"]
+        if seed % 2:
+            glossary = dict(reversed(list(glossary.items())))
         return {
-            "name": pick(names, seed, "wname"),
-            "era": pick(["青铜纪", "铁火纪", "星陨纪"], seed, "era"),
+            "name": pick(fx["names"], seed, "wname") or fx["names"][0],
+            "era": era,
+            "premise": pick(fx["premises"], seed, "premise") or fx["premises"][0],
+            "glossary": glossary,
+            "touchstones": list((get_genre(genre) or get_genre("frontier"))["anchors"][:3]),
+            "tension": pick(fx["tensions"], seed, "tension") or fx["tensions"][0],
+            "player_hook": pick(fx["hooks"], seed, "hook") or fx["hooks"][0],
             "relations": relations,
-            "cosmology": "世界由三枚沉眠的星核支撑，星核呼吸形成季节与魔力潮汐。",
-            "magic_system": pick(magics, seed, "magic"),
-            "tech_baseline": "铁器与水力机械并存，魔导装置稀有。",
-            "summary": "大陆由数个彼此猜忌的王国分割，边境遍布古代遗迹与失控的魔力节点。",
+            "cosmology": fx["cosmology"],
+            "magic_system": fx["magic_system"],
+            "tech_baseline": fx["tech_baseline"],
+            "summary": fx["summary"],
             "nations": nations,
         }
 
@@ -389,6 +767,9 @@ class MockBackend:
             "summary": "玩家听闻半塌的守望塔在夜间发光，可能有未被记录的魔力节点。",
             "objective": "前往守望塔附近（遗迹格）勘察并在夜间观察。",
             "stakes": "若放任不管，魔力渗漏可能吸引危险生物。",
+            "hint": "向附近见多识广的人打听塔的位置。",
+            "refs": [],
+            "ensure_entity": [],
         }
 
     def _t_action(self, messages, seed) -> dict:
@@ -458,13 +839,19 @@ class MockBackend:
     def _t_narrate(self, messages, seed) -> dict:
         """Test double: renders the given facts, invents nothing."""
         lines = []
-        for idx, raw in re.findall(r"^(\d+): (\{.*\})$", self._text(messages), re.M):
-            try:
-                data = json.loads(raw)
-            except ValueError:
-                continue
-            body = " ".join(f"{k}={v}" for k, v in data.items() if k != "action")
-            lines.append({"i": int(idx), "text": f"[{data.get('action')}] {body}".strip()[:120]})
+        for idx, raw in re.findall(r"^(\d+): (.+)$", self._text(messages), re.M):
+            raw = raw.strip()
+            if raw.startswith("{"):
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    continue
+                body = " ".join(f"{k}={v}" for k, v in data.items() if k != "action")
+                text = f"[{data.get('action')}] {body}".strip()[:120]
+            else:
+                # F-15: facts now arrive as pure-Chinese lines, not raw JSON
+                text = f"编年史载：{raw}"[:120]
+            lines.append({"i": int(idx), "text": text})
         return {"lines": lines}
 
     def _t_flavor(self, messages, seed) -> dict:
@@ -486,10 +873,11 @@ class LLMClient:
         self.default_max = int(cfg_get(cfg, "llm.max_tokens_out", 768))
         self.retries = int(cfg_get(cfg, "llm.retries", 2))
         self.degraded = False
+        self.native_tools = bool(cfg_get(cfg, "llm.native_tools", True))
         self.backend_name = "mock" if self.mock else "http"
         self.backend = MockBackend() if self.mock else _HTTPBackend(cfg)
         self.stats = {"calls": 0, "cache_hits": 0, "mock_calls": 0, "errors": 0,
-                      "prompt_tokens": 0, "completion_tokens": 0}
+                      "tool_calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
 
     # -- public
     def ping(self) -> bool:
@@ -503,7 +891,7 @@ class LLMClient:
         max_tokens = int(max_tokens or self.default_max)
         temperature = float(self.cfg.get("llm", {}).get("temperature", 0.85) if temperature is None else temperature)
 
-        key = self._key(messages, task, max_tokens, temperature)
+        key = self._key(messages, task, max_tokens, temperature, json_mode=json_mode)
         if self.use_cache and self.store is not None:
             hit = self.store.cache_get(key)
             if hit is not None:
@@ -516,7 +904,8 @@ class LLMClient:
             self.logger.info("llm→ %s (≈%d tok in, max %d out)", task,
                              estimate_messages(messages), max_tokens)
         started = time.perf_counter()
-        text, finish = self._invoke(messages, max_tokens, temperature, json_mode)
+        resp = self._invoke(messages, max_tokens, temperature, json_mode)
+        text, finish = resp.content, resp.finish_reason
         # A truncated JSON object is worse than useless: spend one more call on a
         # bigger budget, but only if it actually buys us a parseable result.
         if json_mode and finish == "length" and max_tokens < 4000:
@@ -524,7 +913,8 @@ class LLMClient:
             if self.logger:
                 self.logger.warning("llm: response truncated at %d tokens, retrying with %d",
                                     max_tokens, bigger)
-            text2, _ = self._invoke(messages, bigger, temperature, json_mode)
+            resp2 = self._invoke(messages, bigger, temperature, json_mode)
+            text2 = resp2.content
             if parse_json_loose(text2) is not None:
                 text, max_tokens = text2, bigger
         self.stats["calls"] += 1
@@ -536,6 +926,70 @@ class LLMClient:
         if self.use_cache and self.store is not None and text:
             self.store.cache_put(key, task, text)
         return text
+
+    def chat_tools(self, messages: List[dict], tools: List[dict], task: str = "generic",
+                   tool_choice: Any = "auto", max_tokens: Optional[int] = None,
+                   temperature: Optional[float] = None,
+                   json_mode: bool = False) -> Dict[str, Any]:
+        """Native tool-calling chat.
+
+        Returns ``{"content": str, "tool_calls": [{"id","name","arguments"}],
+        "finish_reason": str}``.  Raises :class:`ToolsUnsupported` when native
+        tools are disabled or the backend rejects them; callers keep the old
+        JSON protocol as fallback.
+        """
+        if not self.native_tools or not tools:
+            raise ToolsUnsupported("native tool calling disabled")
+        max_tokens = int(max_tokens or self.default_max)
+        temperature = float(self.cfg.get("llm", {}).get("temperature", 0.85)
+                            if temperature is None else temperature)
+        key = self._key(messages, task, max_tokens, temperature,
+                        json_mode=json_mode, tools=tools, tool_choice=tool_choice)
+        if self.use_cache and self.store is not None:
+            hit = self.store.cache_get(key)
+            if hit is not None:
+                try:
+                    data = json.loads(hit)
+                    if isinstance(data, dict) and isinstance(data.get("tool_calls"), list):
+                        self.stats["cache_hits"] += 1
+                        self.stats["tool_calls"] += len(data.get("tool_calls") or [])
+                        if self.logger:
+                            self.logger.info("llm✓ %s (cache hit, tools)", task)
+                        return data
+                except (ValueError, TypeError):
+                    pass
+        if self.logger:
+            self.logger.info("llm→ %s (tools=%d, ≈%d tok in, max %d out)", task,
+                             len(tools), estimate_messages(messages), max_tokens)
+        started = time.perf_counter()
+        try:
+            resp = self._invoke(messages, max_tokens, temperature, json_mode,
+                                tools=tools, tool_choice=tool_choice)
+        except ToolsUnsupported:
+            self.native_tools = False
+            if self.logger:
+                self.logger.warning("llm: backend does not support tools; falling back to JSON")
+            raise
+        finish = resp.finish_reason
+        if (finish == "length" and max_tokens < 4000
+                and not resp.tool_calls and not resp.content.strip()):
+            bigger = min(4000, max(1200, max_tokens * 3))
+            resp = self._invoke(messages, bigger, temperature, json_mode,
+                                tools=tools, tool_choice=tool_choice)
+            finish = resp.finish_reason
+        result = resp.as_dict()
+        self.stats["calls"] += 1
+        self.stats["tool_calls"] += len(result["tool_calls"])
+        self.stats["prompt_tokens"] += estimate_messages(messages)
+        self.stats["completion_tokens"] += estimate_tokens(
+            result["content"] + json.dumps(result["tool_calls"], ensure_ascii=False))
+        if self.logger:
+            self.logger.info("llm← %s in %.1fs (finish=%s, tools=%d, %d chars)", task,
+                             time.perf_counter() - started, finish or "stop",
+                             len(result["tool_calls"]), len(result["content"]))
+        if self.use_cache and self.store is not None and (result["content"] or result["tool_calls"]):
+            self.store.cache_put(key, task, json.dumps(result, ensure_ascii=False))
+        return result
 
     def json(self, messages: List[dict], task: str = "generic", max_tokens: Optional[int] = None,
              temperature: Optional[float] = None, default: Any = None) -> Any:
@@ -566,24 +1020,42 @@ class LLMClient:
         self.stats[which] = self.stats.get(which, 0) + 1
 
     # -- internals
-    def _key(self, messages, task, max_tokens, temperature) -> str:
+    def _key(self, messages, task, max_tokens, temperature, json_mode=False, tools=None,
+             tool_choice=None) -> str:
         h = hashlib.sha256()
         h.update(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode("utf-8"))
         # backend identity is part of the key: a Mock response must never be
         # replayed as if it came from the real model (or vice versa).
         h.update(f"|{self.backend_name}|{self.model_name()}|{task}|"
-                 f"{max_tokens}|{temperature:.3f}".encode("utf-8"))
+                 f"{max_tokens}|{temperature:.3f}|json={int(bool(json_mode))}".encode("utf-8"))
+        if tools:
+            # tool schemas change what the model can emit; a plain-JSON reply
+            # must never be served for a tool-calling request (or vice versa)
+            tools_blob = json.dumps(tools, ensure_ascii=False, sort_keys=True)
+            h.update(b"|tools=")
+            h.update(tools_blob.encode("utf-8"))
+            if tool_choice is not None:
+                h.update(("|tc=" + json.dumps(tool_choice, ensure_ascii=False, sort_keys=True)).encode("utf-8"))
         return h.hexdigest()
 
     def model_name(self) -> str:
         return getattr(self.backend, "model", "mock")
 
-    def _invoke(self, messages, max_tokens, temperature, json_mode) -> tuple[str, str]:
+    def _invoke(self, messages, max_tokens, temperature, json_mode,
+                tools: Optional[List[dict]] = None,
+                tool_choice: Optional[Any] = None) -> ChatResponse:
         last_err: Optional[Exception] = None
         budget = max_tokens
         for attempt in range(self.retries + 1):
             try:
-                return self.backend.chat(messages, budget, temperature, json_mode)
+                out = self.backend.chat(messages, budget, temperature, json_mode,
+                                        tools=tools, tool_choice=tool_choice)
+                if isinstance(out, ChatResponse):
+                    return out
+                # backwards-compatible 2-tuple backend
+                return ChatResponse(out[0], [], out[1] if len(out) > 1 else "")
+            except ToolsUnsupported:
+                raise
             except urllib.error.HTTPError as exc:
                 # The server answered, so this is a request problem.  The usual
                 # cause is prompt+completion exceeding the context window, which
@@ -596,6 +1068,10 @@ class LLMClient:
                     pass
                 if self.logger:
                     self.logger.error("llm HTTP %s: %s", exc.code, detail)
+                if tools and exc.code in (400, 404, 422, 501):
+                    low = detail.lower()
+                    if any(k in low for k in ("tool", "function", "unsupported", "not support")):
+                        raise ToolsUnsupported(detail or f"HTTP {exc.code}")
                 if exc.code == 400 and budget > 256:
                     budget = max(256, budget // 2)
                     if self.logger:
@@ -608,7 +1084,8 @@ class LLMClient:
                         and self._looks_like_connection_error(exc)):
                     self._switch_to_mock(str(exc))
                     try:
-                        return self.backend.chat(messages, budget, temperature, json_mode)
+                        return self.backend.chat(messages, budget, temperature, json_mode,
+                                                 tools=tools, tool_choice=tool_choice)
                     except Exception as exc2:  # pragma: no cover
                         last_err = exc2
                 if self.logger:

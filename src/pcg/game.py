@@ -64,8 +64,9 @@ class Game:
         self.auto_story = True
 
     # -------------------------------------------------------------- lifecycle
-    def new_world(self, seed: Optional[int] = None, hint: str = "") -> Dict[str, Any]:
-        world = self.wm.create(seed=seed, hint=hint)
+    def new_world(self, seed: Optional[int] = None, hint: str = "",
+                  genre: Optional[str] = None) -> Dict[str, Any]:
+        world = self.wm.create(seed=seed, hint=hint, genre=genre)
         self.world_id = self.wm.world_id
         self.store.set_meta("tick", 0)
         sx = int(cfg_get(self.cfg, "world.start_x", 8))
@@ -128,6 +129,13 @@ class Game:
                                       narrator=self.narrator, logger=self.logger)
         self.evolution = EvolutionEngine(self.store, self.llm, self.cfg, self.wm, self.logger,
                                          rules=self.rules)
+        from .toolbox import ToolBox
+        self.toolbox = ToolBox(self.store, self.wm, self.rules, actions=self.actions,
+                               evolution=self.evolution, narrator=self.narrator,
+                               logger=self.logger)
+        self.narrator.toolbox = self.toolbox
+        self.actions.toolbox = self.toolbox
+        self.evolution.toolbox = self.toolbox
         self.player = entities.Player(self.store, self.world_id, rules=self.rules)
         self._bind_patch_api()
         self.rules.run_code_patches()
@@ -150,7 +158,7 @@ class Game:
     def _patch_register_action(self, spec) -> bool:
         if not isinstance(spec, dict):
             return False
-        ok, _ = self.actions.learn(spec, tick=self.tick())
+        ok, _ = self.actions.learn(spec, tick=self.tick(), player=self.player)
         return ok
 
     def save(self) -> None:
@@ -280,7 +288,7 @@ class Game:
             self._show_stats()
             return True
         if cmd in ("do", "act", "try"):
-            self._do_freeform(" ".join(rest))
+            self._do_freeform(" ".join(rest), allow_replay=True)
             return True
         if cmd in ("actions", "acts"):
             self._show_actions()
@@ -301,19 +309,20 @@ class Game:
             self._auto(n)
             return True
         # anything we do not recognise is treated as free-form intent, which is
-        # the point: "挖开这里" should just work
-        self._do_freeform(line)
+        # the point: "挖开这里" should just work.  Learned actions are only
+        # replayed by an explicit ``do <name|title>``, never by substring luck.
+        self._do_freeform(line, allow_replay=False)
         return True
 
     # --------------------------------------------------------- free-form actions
-    def _do_freeform(self, text: str) -> None:
+    def _do_freeform(self, text: str, allow_replay: bool = True) -> None:
         assert self.player is not None
         text = (text or "").strip()
         if not text:
             print("用法：do <你想做的事>，例如：do 向下挖一条通往地底的竖井")
             return
         program, row = None, None
-        replayed = self.actions.try_learned(text, self.player)
+        replayed = self.actions.try_learned(text, self.player) if allow_replay else None
         if replayed:
             program, row = replayed
             self.store.bump_action_use(row["id"])
@@ -332,12 +341,16 @@ class Game:
         for line in self.actions.apply(self.player, program):
             print("  ·", line)
 
-        patch = program.get("patch")
-        if isinstance(patch, dict) and patch:
-            self._apply_patch(patch, reason=f"玩家动作：{text}")
+        patches = program.get("patches")
+        if not isinstance(patches, list) or not patches:
+            single = program.get("patch")
+            patches = [single] if isinstance(single, dict) and single else []
+        for patch in patches:
+            if isinstance(patch, dict) and patch:
+                self._apply_patch(patch, reason=f"玩家动作：{text}")
         new_action = program.get("new_action")
         if isinstance(new_action, dict) and new_action.get("effects"):
-            ok, name = self.actions.learn(new_action, tick=self.tick())
+            ok, name = self.actions.learn(new_action, tick=self.tick(), player=self.player)
             if ok:
                 print(f"※ 学会新动作「{name}」，以后可直接 do {name}")
 
@@ -383,7 +396,7 @@ class Game:
             local = glossary.get(symbol) or glossary.get(terrain)
             extra = f"　本地称「{local}」" if local and local != label else ""
             print(f"  {symbol} = {label}（{terrain}，{'不可通行' if solid else '可通行'}）{extra}")
-        print("物体/角色符号：o=物体 +=遗迹 %=魔力 b=建筑 v=植物 @=你 汉字=人物 †=尸体")
+        print(render.object_symbol_legend())
         if glossary:
             print("本世界的地名用词：" + "、".join(f"{k}={v}" for k, v in glossary.items()))
 
@@ -499,7 +512,8 @@ class Game:
         if result.get("attacked"):
             print(f"※ {npc['name']}动了手！你受到伤害（HP {self.player.hp}/{self.player.data['hp_max']}）")
         if result.get("mood"):
-            print(f"（{npc['name']}现在 {result['mood']}）")
+            from .sim import mood_label
+            print(f"（{npc['name']}现在 {mood_label(result['mood'])}）")
         if result.get("quest"):
             print(f"※ 新任务「{result['quest']['title']}」："
                   f"{result['quest'].get('data', {}).get('objective', '')}")
@@ -671,20 +685,41 @@ class Game:
         assert self.player is not None
         if cfg_get(self.cfg, "narration.enabled", True):
             self.narrator.narrate_pending(limit=int(cfg_get(self.cfg, "narration.batch", 12)))
-        rows = self.store.recent_events(self.world_id, limit=n)
+        rows = self.store.recent_events(self.world_id, limit=n, by_tick=True)
         if not rows:
             print("还没有任何记录。")
             return
-        for ev in reversed(rows):
+        for ev in sorted(rows, key=lambda e: (int(e.get("tick") or 0), int(e.get("id") or 0))):
             day, hour = ev["tick"] // 24 + 1, ev["tick"] % 24
             lod = {0: "世界", 1: "区域", 2: "子区域", 3: "地块"}.get(ev["lod"], "?")
             print(f"[第{day}天{hour:02d}时·{lod}] {render.format_event(ev)}")
 
     def _show_world(self) -> None:
+        from . import prompts
+        from .genres import get_genre, normalize_touchstones
         world = self.store.get_world(self.world_id)
+        data = world.get("data") or {}
+        preset = get_genre(prompts.world_field(world, "genre", ""))
+        if preset:
+            print(f"题材：{preset['label']}")
         print(f"世界：{world['name']}（{world['era']}）")
-        print(f"魔法：{world['data'].get('magic_system','')}")
-        print(f"科技：{world['data'].get('tech_baseline','')}")
+        premise = prompts.world_field(world, "premise", "")
+        if premise:
+            print(f"前提：{premise}")
+        tension = prompts.world_field(world, "tension", "")
+        if tension:
+            print(f"矛盾：{tension}")
+        hook = prompts.world_field(world, "player_hook", "")
+        if hook:
+            print(f"来历：{hook}")
+        touch = normalize_touchstones(data.get("touchstones"))
+        if touch:
+            print(f"锚点：{'、'.join(touch)}")
+        lore = self.wm.lore_glossary()
+        if lore:
+            print("专名：" + "；".join(f"{k}={v}" for k, v in list(lore.items())[:5]))
+        print(f"魔法：{prompts.world_field(world, 'magic_system')}")
+        print(f"科技：{prompts.world_field(world, 'tech_baseline')}")
         print(f"概要：{world['summary']}")
         print("国家：")
         for n in self.store.list_nations(self.world_id):

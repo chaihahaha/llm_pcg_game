@@ -7,14 +7,17 @@ recent events/dialogue.  Long-term memory lives in SQLite, not in the prompt.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from . import prompts
 from .config import cfg_get
 from .db import Store
-from .llm import LLMClient
+from .llm import LLMClient, ToolsUnsupported, parse_json_loose
 from .rng import hash_int
-from .world import WorldManager
+from .terrain import is_solid
+from .toolbox import ensure_toolbox, llm_supports_tools, tools_for_task
+from .world import LOD_CHUNK, LOD_REGION, LOD_ZONE, WorldManager
 
 
 class Narrator:
@@ -30,6 +33,22 @@ class Narrator:
         self.max_turns = int(cfg_get(cfg, "context.max_dialogue_turns", 6))
         self.max_event_digest = int(cfg_get(cfg, "context.max_event_digest", 12))
         self.memory_keep = int(cfg_get(cfg, "context.npc_memory_keep", 24))
+        self.toolbox = None
+
+    def _toolbox(self):
+        return ensure_toolbox(self, store=self.store, wm=self.wm, rules=self.rules,
+                              actions=None, evolution=None, narrator=self)
+
+    @staticmethod
+    def _json_dict(content: Any) -> Optional[dict]:
+        text = str(content or "").strip()
+        if not text.startswith("{"):
+            return None
+        try:
+            parsed = parse_json_loose(text)
+        except Exception:  # noqa: BLE001
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
     # ------------------------------------------------------------------ briefs
     def player_brief(self, player) -> str:
@@ -62,6 +81,186 @@ class Narrator:
                        + (f"（目标：{objective[:40]}）" if objective else ""))
         return "\n".join(out)
 
+    def _node_text(self, lod: int, x: int, y: int) -> str:
+        """Name + summary of the node of *lod* containing (x, y)."""
+        try:
+            nx, ny, _size = self.wm.bbox(lod, x, y)
+        except Exception:  # noqa: BLE001
+            return ""
+        node = self.store.get_node(self.world_id, lod, nx, ny)
+        if not node:
+            return ""
+        return f"「{node.get('name', '')}」：{str(node.get('summary', ''))[:150]}"
+
+    def story_geography(self, player) -> str:
+        lines = []
+        for lod, label in ((LOD_REGION, "区域"), (LOD_ZONE, "子区域"), (LOD_CHUNK, "地块")):
+            text = self._node_text(lod, player.x, player.y)
+            if text:
+                lines.append(f"{label}{text}")
+        lines.append(
+            f"玩家坐标 ({player.x},{player.y})；方向以地图坐标为准（x 增大为东，y 增大为南）。"
+            "任务线里的地名与方位必须以上述节点名称和真实相对位置为准。"
+        )
+        return "\n".join(lines)
+
+    def story_roster(self, player) -> str:
+        """Local NPC/object/place names the story may safely reference."""
+        lines = []
+        npcs = self.store.npcs_near(self.world_id, player.x, player.y, 14, limit=12)
+        if npcs:
+            lines.append("附近人物：" + "；".join(
+                f"{n['name']}（{n.get('race', '')}{n.get('role', '')}）@[{n['x']},{n['y']}]"
+                for n in npcs))
+        objs = self.store.objects_near(self.world_id, player.x, player.y, 14, limit=16)
+        if objs:
+            lines.append("附近物体：" + "；".join(
+                f"{o['name']}({o['kind']})@[{o['x']},{o['y']}]：{str(o.get('desc') or '')[:36]}"
+                for o in objs))
+        nations = self.store.list_nations(self.world_id)
+        if nations:
+            lines.append("国家：" + "、".join(n["name"] for n in nations[:8]))
+        # nearby chunk/zone names, so a story can mention a real neighbour
+        cs = max(1, int(self.wm.chunk_size))
+        cx, cy = (player.x // cs) * cs, (player.y // cs) * cs
+        near_nodes = self.store.nodes_in_rect(
+            self.world_id, LOD_CHUNK, cx - cs, cy - cs, cx + cs * 2 - 1, cy + cs * 2 - 1)
+        if near_nodes:
+            lines.append("周边地块地名：" + "、".join(n["name"] for n in near_nodes[:9]))
+        zug = self._node_text(LOD_ZONE, player.x, player.y)
+        if zug:
+            lines.append("子区域：" + zug)
+        reg = self._node_text(LOD_REGION, player.x, player.y)
+        if reg:
+            lines.append("区域：" + reg)
+        return "\n".join(lines)
+
+    def _story_known(self) -> Dict[str, set]:
+        wid = self.world_id
+        npcs = {n["name"] for n in self.store.list_npcs(wid, alive_only=False)}
+        nations = {n["name"] for n in self.store.list_nations(wid)}
+        objects = {o["name"] for o in self.store.list_objects(wid, alive_only=False, limit=5000)}
+        nodes = {r["name"] for r in self.store.conn.execute(
+            "SELECT name FROM nodes WHERE world_id=? AND name<>''", (wid,)).fetchall()}
+        return {"npc": npcs, "nation": nations, "object": objects, "node": nodes}
+
+    def _validate_story_refs(self, data: dict) -> tuple:
+        """Return ``(valid_refs, ensure_entries, problems)``."""
+        known = self._story_known()
+        problems: List[str] = []
+        if not isinstance(data, dict):
+            return [], [], ["输出不是一个 JSON 对象"]
+        raw_refs = data.get("refs")
+        if not isinstance(raw_refs, list):
+            problems.append("缺少 refs 数组（即使不引用实体也必须输出 refs: []）")
+            raw_refs = []
+        raw_ensure = data.get("ensure_entity", [])
+        if raw_ensure is None:
+            raw_ensure = []
+        if not isinstance(raw_ensure, list):
+            problems.append("ensure_entity 必须是数组（可为空 []）")
+            raw_ensure = []
+        ensure_entries: List[dict] = []
+        ensure_names: set = set()
+        for ent in raw_ensure[:4]:
+            if not isinstance(ent, dict):
+                continue
+            name = str(ent.get("name") or "").strip()[:20]
+            if not name or name in known["npc"] or name in ensure_names:
+                continue
+            ensure_names.add(name)
+            ensure_entries.append({
+                "name": name,
+                "race": str(ent.get("race") or "")[:16],
+                "role": str(ent.get("role") or "")[:20],
+                "personality": str(ent.get("personality") or "")[:60],
+                "appearance": str(ent.get("appearance") or "")[:80],
+                "dx": ent.get("dx"),
+                "dy": ent.get("dy"),
+            })
+        allowed_kinds = {"npc", "nation", "object", "place", "zone", "chunk"}
+        valid_refs: List[dict] = []
+        seen_refs: set = set()
+        any_known = known["npc"] | known["nation"] | known["object"] | known["node"]
+        for ref in raw_refs:
+            if isinstance(ref, str):
+                kind, name = "", ref.strip()
+            elif isinstance(ref, dict):
+                kind = str(ref.get("kind") or "").strip().lower()
+                name = str(ref.get("name") or "").strip()
+            else:
+                continue
+            if not name:
+                continue
+            if kind == "npc":
+                ok = name in known["npc"] or name in ensure_names
+            elif kind == "nation":
+                ok = name in known["nation"]
+            elif kind == "object":
+                ok = name in known["object"]
+            elif kind in ("place", "zone", "chunk"):
+                ok = name in known["node"]
+            else:
+                ok = name in any_known or name in ensure_names
+            if not ok:
+                hint = "" if kind in allowed_kinds or not kind else f"，kind={kind}"
+                problems.append(f"未知名「{name}」({kind or '未指定'}{hint})")
+                continue
+            key = (kind or "any", name)
+            if key not in seen_refs:
+                seen_refs.add(key)
+                valid_refs.append({"kind": kind or "any", "name": name})
+        return valid_refs, ensure_entries, problems
+
+    def _materialize_story_entities(self, player, entries: List[dict]) -> List[str]:
+        """Spawn story-required new NPCs on free tiles near the player."""
+        created: List[str] = []
+        if not entries:
+            return created
+        candidates: List[tuple] = []
+        for r in range(1, 4):
+            for dx in range(-r, r + 1):
+                for dy in range(-r, r + 1):
+                    if max(abs(dx), abs(dy)) == r:
+                        candidates.append((dx, dy))
+        for ent in entries[:2]:
+            name = ent["name"]
+            if self.store.conn.execute(
+                    "SELECT 1 FROM npcs WHERE world_id=? AND name=?",
+                    (self.world_id, name)).fetchone():
+                continue
+            ordered = list(candidates)
+            try:
+                req_dx, req_dy = int(ent.get("dx") or 0), int(ent.get("dy") or 0)
+            except (TypeError, ValueError):
+                req_dx, req_dy = 0, 0
+            if 0 < max(abs(req_dx), abs(req_dy)) <= 3:
+                ordered.insert(0, (req_dx, req_dy))
+            placed = False
+            for dx, dy in ordered:
+                x, y = player.x + dx, player.y + dy
+                tile = self.store.get_tile(self.world_id, x, y)
+                if not tile or is_solid(tile.get("terrain", "")):
+                    continue
+                if self.store.npcs_at(self.world_id, x, y):
+                    continue
+                if any(o.get("solid") for o in self.store.objects_at(self.world_id, x, y)):
+                    continue
+                tick = int(self.store.get_meta("tick", 0) or 0)
+                self.store.add_npc(
+                    self.world_id, x, y, name, race=ent.get("race", ""),
+                    role=ent.get("role", ""), personality=ent.get("personality", ""),
+                    appearance=ent.get("appearance", ""),
+                    state={"origin": "story"}, tick=tick)
+                created.append(name)
+                placed = True
+                break
+            if not placed and self.logger:
+                self.logger.warning("story ensure_entity %s 没有可用的落脚格，未物化", name)
+        if created:
+            self.store.commit()
+        return created
+
     def maybe_new_story(self, player, force: bool = False) -> Optional[dict]:
         if self.current_quest() and not force:
             return None
@@ -74,22 +273,87 @@ class Narrator:
             self.max_event_digest)
         seed = hash_int("story", self.world_id, player.x, player.y, self.store.get_meta("tick", 0),
                         mod=2 ** 31)
-        text = prompts.story_task(seed, self.player_brief(player), self.wm.world_bible(), recent,
-                                  quest["summary"] if quest else "", self.saga(),
-                                  world_events)
-        msgs = prompts.build(self.wm.world_bible(), text)
-        data = self.llm.json(msgs, task="story", default={})
+        geography = self.story_geography(player)
+        roster = self.story_roster(player)
+
+        def _ask(feedback: str = "") -> dict:
+            text = prompts.story_task(
+                seed, self.player_brief(player), self.wm.world_bible(), recent,
+                quest["summary"] if quest else "", self.saga(), world_events,
+                geography=geography, roster=roster, feedback=feedback)
+            msgs = prompts.build(self.wm.world_bible(), text)
+            if llm_supports_tools(self.llm):
+                tb = self._toolbox()
+                tools = tools_for_task("story")
+                try:
+                    resp = self.llm.chat_tools(msgs, tools, task="story")
+                    if not resp.get("tool_calls"):
+                        parsed = self._json_dict(resp.get("content"))
+                        return parsed if parsed is not None else tb.story_to_data(resp)[0]
+                    data, errors = tb.story_to_data(resp)
+                    if errors:
+                        fb = tb.feedback_messages(msgs, resp, errors)
+                        resp2 = self.llm.chat_tools(fb, tools, task="story")
+                        if resp2.get("tool_calls") or str(resp2.get("content") or "").strip():
+                            data = tb.story_to_data(resp2)[0]
+                    return data
+                except ToolsUnsupported:
+                    pass
+            fb_msgs = prompts.build(self.wm.world_bible(),
+                                    text + prompts.legacy_hint("story"))
+            return self.llm.json(fb_msgs, task="story", default={})
+
+        data = _ask()
+        if not isinstance(data, dict):
+            data = {}
         title = str(data.get("title") or "").strip()
         if not title:
             return None
+        valid_refs, ensure_entries, problems = self._validate_story_refs(data)
+        if problems:
+            feedback = "；".join(problems[:8])
+            data2 = _ask(feedback)
+            if isinstance(data2, dict) and str(data2.get("title") or "").strip():
+                data = data2
+                title = str(data.get("title") or "").strip()
+                valid_refs, ensure_entries, problems = self._validate_story_refs(data)
+        created: List[str] = []
+        if problems:
+            # Still invalid after one retry: never land invented names.  Keep
+            # only refs that already exist in the database.
+            if self.logger:
+                self.logger.warning("story refs still unresolved: %s", "；".join(problems[:4]))
+            if self.rules is not None and hasattr(self.rules, "record_failure"):
+                try:
+                    self.rules.record_failure(
+                        "任务线引用未知名被忽略：" + "；".join(problems[:4]))
+                except Exception:  # noqa: BLE001
+                    pass
+            known = self._story_known()
+            valid_refs = [r for r in valid_refs
+                          if not (r.get("kind") == "npc" and r["name"] not in known["npc"])]
+            ensure_entries = []
+        else:
+            created = self._materialize_story_entities(player, ensure_entries)
+            for name in created:
+                if not any(r.get("kind") == "npc" and r.get("name") == name for r in valid_refs):
+                    valid_refs.append({"kind": "npc", "name": name})
+            # ensure entities that could not find a free tile must not leave
+            # dangling refs behind
+            known = self._story_known()
+            valid_refs = [r for r in valid_refs
+                          if not (r.get("kind") == "npc" and r["name"] not in known["npc"])]
         if quest:
             self.store.resolve_story(quest["id"], "replaced")
+        data_obj = {"objective": str(data.get("objective") or ""),
+                    "stakes": str(data.get("stakes") or ""),
+                    "hint": str(data.get("hint") or ""),
+                    "refs": valid_refs}
+        if created:
+            data_obj["entities"] = created
         self.store.set_story(
             self.world_id, int(self.store.get_meta("tick", 0) or 0), title,
-            str(data.get("summary") or ""), "active",
-            {"objective": str(data.get("objective") or ""),
-             "stakes": str(data.get("stakes") or ""),
-             "hint": str(data.get("hint") or "")},
+            str(data.get("summary") or ""), "active", data_obj,
         )
         self.store.add_event(self.world_id, int(self.store.get_meta("tick", 0) or 0), 3, None,
                              player.x, player.y, "story", "",
@@ -146,7 +410,7 @@ class Narrator:
         Derived from real state (hostility, injuries, the npc->player relation
         edge and its grudge memories) rather than left for the model to guess.
         """
-        from .sim import sim_state
+        from .sim import mood_label, sim_state
 
         sim = sim_state(npc)
         bits = []
@@ -163,7 +427,7 @@ class Narrator:
         hp, hp_max = int(npc["hp"]), int(npc["hp_max"]) or 1
         if hp < hp_max:
             bits.append(f"你身上有伤（HP {hp}/{hp_max}，伤口还在疼）")
-        bits.append(f"当前情绪：{npc.get('mood', '平静')}")
+        bits.append(f"当前情绪：{mood_label(npc.get('mood')) or '平静'}")
         bits.append(f"需求：饥饿{sim['hunger']:.0f} 疲惫{sim['fatigue']:.0f} "
                     f"愤怒{sim['anger']:.0f} 士气{sim['morale']:.0f}")
         return "；".join(bits)
@@ -174,8 +438,13 @@ class Narrator:
         Keeps dialogue tied to recorded facts, so the NPC cannot describe
         events that never happened or contradict the archive.
         """
-        rows = self.store.events_mentioning(self.world_id, npc["name"], limit=limit)
-        return "；".join(f"[第{e['tick'] // 24 + 1}天]{e['summary'][:60]}" for e in rows)
+        rows = self.store.events_mentioning(self.world_id, npc["name"], limit=limit + 4)
+        lines = []
+        for e in rows:
+            text = (e.get("summary") or "").strip() or prompts.fact_to_chinese(e)
+            if text:
+                lines.append(f"[第{e['tick'] // 24 + 1}天]{text[:60]}")
+        return "；".join(lines[-limit:])
 
     def npc_relation_digest(self, npc: dict, limit: int = 6) -> str:
         rels = self.store.relations_for(self.world_id, "npc", npc["name"], limit=limit)
@@ -201,7 +470,29 @@ class Narrator:
             stance=self.stance_digest(npc),
             constraints="；".join(self.npc_constraints(npc)))
         msgs = prompts.build(self.wm.world_bible(), text)
-        data = self.llm.json(msgs, task="dialogue", default={})
+        data = None
+        if llm_supports_tools(self.llm):
+            tb = self._toolbox()
+            tools = tools_for_task("dialogue")
+            try:
+                resp = self.llm.chat_tools(msgs, tools, task="dialogue")
+                parsed = self._json_dict(resp.get("content")) if not resp.get("tool_calls") else None
+                if parsed is not None and (
+                        "reply" in parsed or "action" in parsed or "mood" in parsed):
+                    data = parsed
+                else:
+                    data, errors = tb.dialogue_to_data(resp)
+                    if errors:
+                        fb = tb.feedback_messages(msgs, resp, errors)
+                        resp2 = self.llm.chat_tools(fb, tools, task="dialogue")
+                        if resp2.get("tool_calls") or str(resp2.get("content") or "").strip():
+                            data = tb.dialogue_to_data(resp2)[0]
+            except ToolsUnsupported:
+                data = None
+        if data is None:
+            fb_msgs = prompts.build(self.wm.world_bible(),
+                                    text + prompts.legacy_hint("dialogue"))
+            data = self.llm.json(fb_msgs, task="dialogue", default={})
         reply = str(data.get("reply") or "……").strip()
         attacked = str(data.get("action") or "") == "attack"
         if attacked and npc.get("alive", 1):
@@ -219,8 +510,10 @@ class Narrator:
         tick = int(self.store.get_meta("tick", 0) or 0)
         self.store.add_dialogue(self.world_id, npc["id"], tick, "player", line)
         self.store.add_dialogue(self.world_id, npc["id"], tick, "npc", reply)
-        if data.get("mood"):
-            self.store.update_npc(npc["id"], mood=str(data["mood"])[:16], updated_tick=tick)
+        from .sim import normalize_mood
+        canon_mood = normalize_mood(data.get("mood")) if data.get("mood") is not None else None
+        if canon_mood:
+            self.store.update_npc(npc["id"], mood=canon_mood, updated_tick=tick)
 
         # persist what this NPC now knows, and how it feels about the player
         for mem in (data.get("memories") or [])[:3]:
@@ -252,7 +545,7 @@ class Narrator:
                 created_quest = self.store.current_story(self.world_id)
         self.store.prune_dialogue(self.world_id)
         self.store.commit()
-        return {"reply": reply, "mood": data.get("mood", ""), "action": action,
+        return {"reply": reply, "mood": canon_mood or "", "action": action,
                 "quest": created_quest}
 
     def consolidate_memories(self, npc: dict) -> bool:
@@ -291,6 +584,18 @@ class Narrator:
         return True
 
     # ------------------------------------------------------------- narration
+    @staticmethod
+    def _english_hits(data: Any) -> int:
+        """How many English words/identifiers leaked into narrated lines."""
+        lines = data.get("lines") if isinstance(data, dict) else None
+        if not isinstance(lines, list):
+            return 0
+        hits = 0
+        for line in lines:
+            if isinstance(line, dict):
+                hits += len(re.findall(r"[A-Za-z]{2,}", str(line.get("text", ""))))
+        return hits
+
     def narrate_pending(self, limit: int = 12, force: bool = False) -> int:
         """Turn engine-produced facts into prose.
 
@@ -302,22 +607,104 @@ class Narrator:
         pending = self.store.pending_events(self.world_id, limit=limit)
         if not pending:
             return 0
+        tb = self._toolbox() if llm_supports_tools(self.llm) else None
+        tools = tools_for_task("narrate") if tb is not None else []
         for batch in (pending[i:i + limit] for i in range(0, len(pending), limit)):
-            facts = "\n".join(f"{i}: {json.dumps(e['data'], ensure_ascii=False)}"
-                              for i, e in enumerate(batch))
+            by_id = {int(e["id"]): e for e in batch}
             seed = hash_int("narrate", self.world_id, batch[0]["id"], mod=2 ** 31)
-            msgs = prompts.build(self.wm.world_bible(),
-                                 prompts.narrate_task(seed, self.wm.world_bible(), facts))
-            data = self.llm.json(msgs, task="narrate", max_tokens=900, temperature=0.7,
-                                 default={})
+            lines: List[dict] = []
+            data: Any = None
+            used_tools = False
+            msgs: List[dict] = []
+            if tb is not None:
+                # event ids are the fact ids the model must echo back
+                facts = "\n".join(f"{int(e['id'])}: {prompts.fact_to_chinese(e)}"
+                                   for e in batch)
+                msgs = prompts.build(self.wm.world_bible(),
+                                     prompts.narrate_task(seed, self.wm.world_bible(), facts))
+                try:
+                    resp = self.llm.chat_tools(msgs, tools, task="narrate",
+                                               max_tokens=900, temperature=0.7)
+                    parsed = (self._json_dict(resp.get("content"))
+                              if not resp.get("tool_calls") else None)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("lines"), list):
+                        lines = parsed["lines"]
+                        data = parsed
+                    else:
+                        used_tools = True
+                        lines, errors = tb.narrate_to_lines(resp, list(by_id))
+                        if errors and resp.get("tool_calls"):
+                            fb = tb.feedback_messages(msgs, resp, errors)
+                            resp2 = self.llm.chat_tools(fb, tools, task="narrate",
+                                                       max_tokens=900, temperature=0.6)
+                            lines2, _ = tb.narrate_to_lines(resp2, list(by_id))
+                            if resp2.get("tool_calls") or lines2:
+                                lines = lines2
+                        data = {"lines": lines}
+                except ToolsUnsupported:
+                    tb = None
+                    data = None
+            if data is None:
+                # legacy JSON fallback: facts are numbered 0..n-1
+                facts = "\n".join(f"{i}: {prompts.fact_to_chinese(e)}"
+                                   for i, e in enumerate(batch))
+                msgs = prompts.build(
+                    self.wm.world_bible(),
+                    prompts.narrate_task(seed, self.wm.world_bible(), facts)
+                    + prompts.legacy_hint("narrate"))
+                data = self.llm.json(msgs, task="narrate", max_tokens=900, temperature=0.7,
+                                     default={})
+                lines = data.get("lines") if isinstance(data, dict) else []
+                used_tools = False
+            if not isinstance(lines, list):
+                lines = []
+            if self._english_hits({"lines": lines}) > 0:
+                # one retry with an explicit Chinese-only reminder; keep whichever
+                # answer has fewer English tokens (but never trade prose for empty)
+                retry_msgs = list(msgs) + [
+                    {"role": "assistant",
+                     "content": json.dumps({"lines": lines}, ensure_ascii=False)},
+                    {"role": "user",
+                     "content": "上一条回答里混入了英文单词或英文标识符。请只使用简体中文重写全部 lines，"
+                                "保留 fact_id 编号，每条 20-50 字，不得出现任何英文字母。"},
+                ]
+                if used_tools and tb is not None:
+                    try:
+                        retry_resp = self.llm.chat_tools(retry_msgs, tools, task="narrate_zh",
+                                                         max_tokens=900, temperature=0.5)
+                        retry_lines, _ = tb.narrate_to_lines(retry_resp, list(by_id))
+                        if (retry_lines
+                                and self._english_hits({"lines": retry_lines})
+                                < self._english_hits({"lines": lines})):
+                            lines = retry_lines
+                            data = {"lines": lines}
+                    except ToolsUnsupported:
+                        pass
+                else:
+                    retry = self.llm.json(retry_msgs, task="narrate_zh", max_tokens=900,
+                                          temperature=0.5, default={})
+                    if (isinstance(retry, dict) and isinstance(retry.get("lines"), list)
+                            and retry["lines"]
+                            and self._english_hits(retry) < self._english_hits({"lines": lines})):
+                        data = retry
+                        lines = retry["lines"]
             written = 0
-            for line in (data.get("lines") or []):
+            for line in lines:
+                if not isinstance(line, dict):
+                    continue
                 try:
                     idx = int(line.get("i"))
                 except (TypeError, ValueError):
                     continue
                 text = str(line.get("text", "")).strip()
-                if 0 <= idx < len(batch) and text:
+                if not text:
+                    continue
+                if used_tools:
+                    ev = by_id.get(idx)
+                    if ev is not None:
+                        self.store.set_event_summary(int(ev["id"]), text)
+                        written += 1
+                elif 0 <= idx < len(batch):
                     self.store.set_event_summary(int(batch[idx]["id"]), text)
                     written += 1
             self.store.commit()

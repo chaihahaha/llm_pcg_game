@@ -12,12 +12,16 @@ OBJ_SYM = {
     "rock": "o", "ruin": "+", "plant": "v", "tree": "T", "arcane": "%",
     "building": "b", "item": "i", "ore": "*", "water": "~", "track": ".",
     "altar": "&", "corpse": "x", "creature": "c", "object": "o", "feature": "o",
+    "rot": "x", "food": "i", "crop": "v", "meat": "i", "ration": "i",
+    "fire": "!", "lava": "!",
 }
 
 OBJ_LABEL = {
     "rock": "岩石", "ruin": "残骸", "plant": "植物", "tree": "树木", "arcane": "魔力物",
     "building": "建筑", "item": "物品", "ore": "矿脉", "water": "水源", "track": "痕迹",
     "altar": "祭坛", "corpse": "尸骸", "creature": "生物", "object": "物体", "feature": "地物",
+    "rot": "腐坏物", "food": "食物", "crop": "作物", "meat": "肉食", "ration": "口粮",
+    "fire": "火焰", "lava": "熔岩",
 }
 
 RUBBLE_SYM = "x"     # destroyed objects stay on the map as ruins
@@ -26,6 +30,24 @@ CORPSE_SYM = "†"     # so do the dead, otherwise killing leaves no trace
 
 def default_label(terrain: str) -> str:
     return default_desc(terrain)
+
+
+def object_symbol_legend() -> str:
+    """Every object kind the renderer can draw, grouped by glyph."""
+    groups: Dict[str, list] = {}
+    for kind, sym in OBJ_SYM.items():
+        label = OBJ_LABEL.get(kind, "物体")
+        bucket = groups.setdefault(sym, [])
+        if label not in bucket:
+            bucket.append(label)
+    body = " ".join(f"{sym}={'/'.join(labels)}" for sym, labels in groups.items())
+    return "物体/角色符号：" + body + "\n  标记：@=你 汉字=人物 †=尸体 x=残迹"
+
+
+def symbol_legend() -> str:
+    """Full symbol table: every terrain, every object kind, and the markers."""
+    terrain = " ".join(f"{sym}={label}" for _t, (sym, _s, label) in TERRAIN.items())
+    return "地形：" + terrain + "\n" + object_symbol_legend()
 
 
 def _npc_char(npc: dict) -> str:
@@ -75,7 +97,7 @@ def legend_line(wm, tiles: Dict, objs) -> str:
         alive = o.get("alive", 1)
         kind = o.get("kind", "object")
         sym = OBJ_SYM.get(kind, "o") if alive else RUBBLE_SYM
-        label = OBJ_LABEL.get(kind, kind) if alive else "残迹"
+        label = OBJ_LABEL.get(kind, "物体") if alive else "残迹"
         seen.setdefault(sym, label)
 
     extra = []
@@ -135,9 +157,11 @@ def render_view(wm, cx: int, cy: int, size: int = 16, player=None) -> str:
     lines.append("")
     lines.append(legend_line(wm, tiles, objs))
     if npcs:
+        from .sim import mood_label
         near = sorted(npcs, key=lambda n: abs(n["x"] - cx) + abs(n["y"] - cy))[:6]
         lines.append("附近人物：" + "，".join(
-            f"{n['name']}({n['role']},{n['mood']})[{n['x']},{n['y']}]" for n in near))
+            f"{n['name']}({n['role']},{mood_label(n.get('mood')) or '平静'})[{n['x']},{n['y']}]"
+            for n in near))
     return "\n".join(lines)
 
 
@@ -185,9 +209,11 @@ def render_tile_info(wm, x: int, y: int, describe: bool = True) -> str:
 
     npcs = store.npcs_at(world_id, x, y)
     if npcs:
+        from .sim import mood_label
         lines.append("人物：")
         for n in npcs:
-            lines.append(f"  · {n['name']}（{n['race']} {n['role']}，{n['mood']}，"
+            lines.append(f"  · {n['name']}（{n['race']} {n['role']}，"
+                         f"{mood_label(n.get('mood')) or '平静'}，"
                          f"HP {n['hp']}/{n['hp_max']}）：{n['personality'] or '看不出情绪。'}")
     bodies = [n for n in store.npcs_at(world_id, x, y, alive_only=False) if not n.get("alive", 1)]
     if bodies:
@@ -198,7 +224,10 @@ def render_tile_info(wm, x: int, y: int, describe: bool = True) -> str:
 
     events = store.events_for_player(world_id, x, y, 1, limit=3)
     if events:
-        lines.append("此处发生过：" + "；".join(e["summary"][:50] for e in events))
+        texts = [(e.get("summary") or "").strip()[:50] for e in events]
+        texts = [t for t in texts if t]
+        if texts:
+            lines.append("此处发生过：" + "；".join(texts))
     return "\n".join(lines)
 
 

@@ -1,7 +1,9 @@
 # LLM-PCG 开放世界 Roguelike
 
 一个**没有图形界面**的文字 roguelike：世界的历史演化（国家、民族、魔法、科技、矿产、农业、天气）、
-每一格的地貌与物体描述、NPC 对话与故事线，全部由本地大模型实时生成；
+每一格的地貌与物体描述、NPC 对话与故事线，全部由本地大模型实时生成。
+世界风格由**题材预设**锚定（中古边镇默认、乡土志怪、大航海港湾、煤铁工业、东方江湖、接地气废土），
+追求"熟悉感 + 戏剧性"，用一句话前提、3 个文化锚点和 ≤5 个通俗专名约束用词，不堆砌生造术语；
 移动、战斗、掉落等简单逻辑由 Python 完成。所有 LLM 产物写进 SQLite，随玩随存。
 
 * 地图按 **树状 LOD 分层**（世界 → 区域 → 子区域 → 地块 → 格子 → 物体）自顶向下按需生成，
@@ -15,14 +17,16 @@
 # 1) 需要 OpenAI 兼容服务（默认 127.0.0.1:8080，llama.cpp 亦可）
 python3 scripts/check_llm.py            # 连通性与生成速度自检
 
-# 2) 新建世界（真实模型）
+# 2) 新建世界（真实模型；默认题材 frontier 中古边镇）
 python3 main.py --new
+python3 main.py --new --genre folklore --hint "多写庙会与宗族"   # 指定题材与额外要求
+python3 main.py --new --genre auto --seed 7                     # 按 seed 自动选题材
 
 # 3) 继续最近的存档
 python3 main.py --load
 
 # 4) 离线试玩：不需要模型，使用确定性 Mock 后端
-python3 main.py --new --mock
+python3 main.py --new --mock --genre industrial
 
 # 5) 非交互跑一段指令
 python3 main.py --new --mock --script scripts/demo.txt
@@ -44,7 +48,7 @@ python3 main.py --new --mock --script scripts/demo.txt
 | `story` / `newstory` | 查看 / 立即生成任务线 |
 | `journal [n]` | 最近事件（含世界级大事） |
 | `talk` 时 NPC 会记住你 | 每个 NPC 有长期记忆账本（`npc_memory`），超限时由 LLM 压缩而非丢弃 |
-| `world` | 世界圣经（国家 / 魔法 / 科技） |
+| `world` | 世界圣经（题材 / 前提 / 专名表 / 国家 / 魔法 / 科技） |
 | `stats` | 数据库规模与 LLM 调用/缓存统计 |
 | `auto <n>` | 自动探索 n 步 |
 | `do <自由描述>` | **让大模型把你想要的任何事变成行动**；无法识别的输入也默认走这里 |
@@ -100,7 +104,7 @@ do 我要让这片土地上的活物不必再进食，饥饿的增长从此为�
 ## 目录结构
 
 ```
-main.py                 入口（--new/--load/--mock/--script）
+main.py                 入口（--new/--load/--genre/--hint/--mock/--script）
 configs/default.json    配置（模型、LOD 尺寸、演化周期、上下文预算）
 src/pcg/
   config.py             配置合并与点号取值
@@ -110,13 +114,14 @@ src/pcg/
   prompts.py            提示词模板（稳定前缀、机器可读 task 标记）
   llm.py                OpenAI 兼容客户端 + 缓存 + JSON 修复 + Mock 后端
   db.py                 SQLite schema 与 DAO
+  genres.py             题材预设 / 命名规则 / 世界风格校验与收敛
   world.py              LOD 树生成与落库
   evolution.py          多 LOD 演化引擎
   entities.py           玩家 / 移动 / 战斗（纯 Python）
   narrative.py          故事线导演 + NPC 对话
   render.py             16x16 文本渲染与格子说明
   game.py               编排与 REPL
-scripts/                check_llm.py / smoke_test.py / demo*.txt
+scripts/                check_llm.py / smoke_test.py / world_diversity.py / demo*.txt
 tests/                  unittest（python3 -m unittest discover -s tests）
 docs/DESIGN.md          架构与上下文预算策略
 ```
@@ -124,8 +129,9 @@ docs/DESIGN.md          架构与上下文预算策略
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 50 个用例，全部走 Mock，零网络
+python3 -m unittest discover -s tests -v   # 全部走 Mock，零网络（当前 214 个用例）
 python3 scripts/smoke_test.py              # 端到端冒烟
+python3 scripts/world_diversity.py --mock  # 5 seed × 3 题材的世界风格多样性验收（秒级）
 
 # 长跑一致性 QA：探索 A -> 远行 B -> 时间流逝 -> 返回 A，检查世界是否"活着"且自洽
 python3 scripts/qa_consistency.py --mock                       # 秒级，查结构性缺陷
@@ -142,6 +148,8 @@ QA 会检查：物体身份是否保持、被毁物是否留下残迹、死者�
 `configs/default.json`：
 
 * `llm.context_limit` — 上下文上限（默认 65536，与本地服务 n_ctx 对齐）。
+* `world.genre` — 世界题材：`frontier`（默认）/ `folklore` / `age_of_sail` / `industrial` /
+  `eastern` / `post_ruin` / `auto`；也可用命令行 `--genre` 临时覆盖。
 * `world.region_size / zone_size / chunk_size / view_size` — LOD 尺寸。
 * `evolution.schedule` — 各 LOD 的演化周期（游戏小时）。
 * `evolution.max_llm_calls_per_wait` — 单次等待的 LLM 调用上限（控制成本）。
@@ -149,7 +157,7 @@ QA 会检查：物体身份是否保持、被毁物是否留下残迹、死者�
 
 ## 已知限制
 
-* 本地模型每步生成约 30–60 秒（~14 tok/s），一次完整"新世界"约 3–4 分钟。
+* 本地模型（实测 9931 上 ~45 tok/s）每步生成约 10–25 秒，一次完整"新世界"约 75 秒。
 * 世界规模受上下文约束刻意受限：国家 3–5 个，NPC 上限 200，事件表自动裁剪。
 * 模型可以改游戏行为，但只能通过**白名单效果** + **AST 校验过的沙箱**：
   禁止 `import`/`while`/`with`/`class`/dunder 访问，整数常量有上限；

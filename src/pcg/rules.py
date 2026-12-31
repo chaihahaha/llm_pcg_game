@@ -47,6 +47,13 @@ DEFAULTS: Dict[str, Any] = {
     "fire_burnout_hours": 48.0,
     "food_spoil_hours": 72.0,
     "relation_decay": 1.0,          # points per week toward neutral
+    # --- recovery / foraging knobs: needs must be able to come back down -----
+    "sleep_recovery_rate": 15.0,    # fatigue recovered per 24h while asleep
+    "wake_at": 60.0,                # fatigue at which a sleeper wakes up
+    "collapse_at": 95.0,            # fatigue at which an awake NPC collapses
+    "morale_recover_rate": 5.0,     # morale regained per 24h when not stressed
+    "forage_rate": 1.0,             # multiplier on wild/plant foraging relief
+    "forage_radius": 5,             # tiles within which a plant can be foraged
 }
 
 _RULE_DOC = {
@@ -70,6 +77,12 @@ _RULE_DOC = {
     "fire_burnout_hours": "float 0-1000，火多久烧尽",
     "food_spoil_hours": "float 0-1000，食物多久腐败",
     "relation_decay": "float 0-5，关系每周向中立回落多少",
+    "sleep_recovery_rate": "float 0-100，睡着时每 24h 恢复的疲惫",
+    "wake_at": "float 0-100，疲惫降到多少会醒来",
+    "collapse_at": "float 0-100，疲惫升到多少会昏睡",
+    "morale_recover_rate": "float 0-50，不饥不累时每 24h 回升的士气",
+    "forage_rate": "float 0-10，野外/植株采集的饱食倍率",
+    "forage_radius": "int 0-12，能采到植株的格数范围",
 }
 
 _RULE_BOUNDS = {
@@ -85,6 +98,9 @@ _RULE_BOUNDS = {
     "mood_override_hours": (0, 240),
     "fire_burnout_hours": (0.0, 1000.0), "food_spoil_hours": (0.0, 1000.0),
     "relation_decay": (0.0, 5.0),
+    "sleep_recovery_rate": (0.0, 100.0), "wake_at": (0.0, 100.0),
+    "collapse_at": (0.0, 100.0), "morale_recover_rate": (0.0, 50.0),
+    "forage_rate": (0.0, 10.0), "forage_radius": (0, 12),
 }
 
 
@@ -111,6 +127,15 @@ _RULE_ALIASES: Dict[str, str] = {
     "fire_duration_hours": "fire_burnout_hours", "fire_lifetime": "fire_burnout_hours",
     "food_spoil_time": "food_spoil_hours", "spoil_hours": "food_spoil_hours",
     "relationship_decay": "relation_decay", "relation_decay_rate": "relation_decay",
+    "fatigue_recovery_rate": "sleep_recovery_rate", "sleep_recovery": "sleep_recovery_rate",
+    "rest_recovery_rate": "sleep_recovery_rate", "fatigue_recover_rate": "sleep_recovery_rate",
+    "wake_fatigue": "wake_at", "wake_threshold": "wake_at", "wake_fatigue_at": "wake_at",
+    "collapse_threshold": "collapse_at", "collapse_fatigue": "collapse_at",
+    "collapse_fatigue_at": "collapse_at", "exhaustion_threshold": "collapse_at",
+    "morale_recovery_rate": "morale_recover_rate", "morale_recovery": "morale_recover_rate",
+    "morale_restore_rate": "morale_recover_rate", "morale_regain_rate": "morale_recover_rate",
+    "forage_multiplier": "forage_rate", "foraging_rate": "forage_rate",
+    "forage_range": "forage_radius", "forage_distance": "forage_radius",
 }
 
 # vocabulary so "threshold" can find "at", "growth" can find "rate", ...
@@ -161,7 +186,19 @@ class RuntimeRules:
         self.api: Dict[str, Any] = {}
         self.code_errors: List[str] = []
         self.patch_failures: List[str] = []
+        self.failures: List[str] = []   # rejected stuff worth showing the player
         self.load()
+
+    def record_failure(self, msg: str) -> None:
+        """Record a rejected rule/evolution change so it is visible, not silent."""
+        text = str(msg or "").strip()
+        if not text:
+            return
+        if text not in self.failures:
+            self.failures.append(text)
+            del self.failures[:-20]
+        if self.logger:
+            self.logger.warning("rejected change: %s", text)
 
     def bind_api(self, api: Dict[str, Any]) -> None:
         """Hand the patch layer the surface it may monkey-patch.
@@ -177,7 +214,7 @@ class RuntimeRules:
             ok, msg = self.set_rule(str(key), value, reason=str(reason),
                                     tick=self._tick() if tick is None else int(tick),
                                     source="code")
-            if not ok:
+            if not ok and (not self.patch_failures or self.patch_failures[-1] != msg):
                 self.patch_failures.append(msg)
             return ok
 
@@ -227,7 +264,6 @@ class RuntimeRules:
         source = row.get("expr") or ""
         if not self.api:
             return True, ""   # nothing bound yet; will run on bind
-        self.patch_failures = []
         try:
             exec_patch(source, {"api": self.api})
         except SandboxError as exc:
@@ -253,21 +289,34 @@ class RuntimeRules:
             if row["kind"] == "code":
                 self._run_code(row, reapply=True)
 
+    @staticmethod
+    def _code_target(name: Optional[str], source: str) -> str:
+        tag = "".join(ch for ch in str(name or "").strip() if ch.isalnum() or ch in "_-")[:24]
+        if not tag:
+            import hashlib
+            tag = hashlib.sha1(source.strip().encode("utf-8")).hexdigest()[:10]
+        return f"code:{tag}"
+
     def add_code_patch(self, source: str, reason: str = "", tick: int = 0,
-                       source_tag: str = "llm") -> Tuple[bool, str]:
+                       source_tag: str = "llm", name: Optional[str] = None) -> Tuple[bool, str]:
         err = validate_code(source, extra_names={"api"})
         if err:
             return False, f"代码补丁被沙箱拒绝：{err}"
-        self.store.upsert_patch(self.world_id, "code", "code", expr=source.strip(),
+        # every patch gets its own stable slot: a second patch must never
+        # silently overwrite the first one
+        target = self._code_target(name, source)
+        before = len(self.patch_failures)
+        self.store.upsert_patch(self.world_id, "code", target, expr=source.strip(),
                                 reason=reason[:200], source=source_tag, tick=tick)
         self.store.commit()
-        row = self.store.get_patch(self.world_id, "code", "code")
+        row = self.store.get_patch(self.world_id, "code", target)
         ok, msg = self._run_code(row or {}, reapply=True)
         if not ok:
             return False, msg
-        if self.patch_failures:
+        new_failures = list(dict.fromkeys(self.patch_failures[before:]))
+        if new_failures:
             return True, ("代码补丁已生效，但其中有条目被拒绝："
-                          + "；".join(self.patch_failures[:3]))
+                          + "；".join(new_failures[:3]))
         return True, "代码补丁已生效"
 
     def add_hook_callable(self, hook: str, fn: Callable, reason: str = "") -> bool:
@@ -377,7 +426,21 @@ class RuntimeRules:
         return True, f"钩子 {hook} 已生效"
 
     def remove(self, target: str) -> bool:
-        row = self.sources.get(target) or self.store.get_patch(self.world_id, "code", target)
+        t = str(target or "").strip()
+        row = self.sources.get(t)
+        if not row and t in ("code", "codepatch", "code_patch"):
+            # legacy single-slot call: drop the oldest code patch
+            codes = self.code_patches()
+            row = codes[0] if codes else None
+        if not row:
+            row = self.store.get_patch(self.world_id, "code", t)
+        if not row:
+            row = self.store.get_patch(self.world_id, "code", f"code:{t}")
+        if not row:
+            for cand in self.store.list_patches(self.world_id, enabled_only=True):
+                if cand["kind"] == "code" and cand["target"].split(":", 1)[-1] == t:
+                    row = cand
+                    break
         if not row:
             return False
         self.store.delete_patch(int(row["id"]))
@@ -409,6 +472,8 @@ class RuntimeRules:
                        + "\n".join("    " + ln for ln in (row.get("expr") or "").splitlines()))
         for err in self.code_errors:
             out.append(f"⚠ {err}")
+        for fail in self.failures:
+            out.append(f"⚠ 被拒：{fail}")
         return out
 
     @staticmethod

@@ -23,12 +23,16 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import prompts
 from .config import cfg_get
 from .db import Store
-from .llm import LLMClient
+from .genres import (GLOSSARY_ADD_LIMIT, MAX_GLOSSARY, MAX_MEANING_CHARS, looks_like_terrain_labels,
+                     normalize_glossary)
+from .llm import LLMClient, ToolsUnsupported, parse_json_loose
 from .rng import hash_int, hash_unit
-from .sim import Simulator, sim_digest
+from .sim import Simulator, mood_label, normalize_mood, sim_digest
 from .terrain import is_solid, normalize, normalize_kind
 from .tokens import estimate_tokens
-from .world import LOD_CHUNK, LOD_NAMES, LOD_REGION, LOD_WORLD, LOD_ZONE, WorldManager, _field
+from .toolbox import ensure_toolbox, llm_supports_tools, tools_for_task
+from .world import (LOD_CHUNK, LOD_NAMES, LOD_REGION, LOD_WORLD, LOD_ZONE, _OBJ_SOLID,
+                    WorldManager, _field)
 
 _EMPTY_VALUES = {"", "无", "none", "null", "n/a", "na", "-", "未知", "未定", "不详"}
 
@@ -64,6 +68,25 @@ class EvolutionEngine:
         # the deterministic substrate runs on every advance, with zero LLM calls
         self.sim = Simulator(store, wm, rules, logger) if rules is not None else None
         self._player_xy: Optional[Tuple[int, int]] = None
+        self.failures: List[str] = []   # rejected deltas, surfaced via rules.describe()
+        self.toolbox = None
+
+    def _toolbox(self):
+        return ensure_toolbox(self, store=self.store, wm=self.wm, rules=self.rules,
+                              actions=None, evolution=self, narrator=None)
+
+    def _fail(self, msg: str) -> None:
+        """A rejected evolution delta must be auditable, never silent."""
+        text = str(msg or "").strip()
+        if not text:
+            return
+        if text not in self.failures:
+            self.failures.append(text)
+            del self.failures[:-20]
+        if self.rules is not None:
+            self.rules.record_failure(text)
+        elif self.logger:
+            self.logger.warning("evolution rejected: %s", text)
 
     # ------------------------------------------------------------------ tick
     def tick(self) -> int:
@@ -203,7 +226,41 @@ class EvolutionEngine:
                 text += f"\n【世界法则施加的倾向】{bias[:200]}"
         text = self._fit_budget(text)
         msgs = prompts.build(self.wm.world_bible(), text)
-        data = self.llm.json(msgs, task=task, default={})
+        if llm_supports_tools(self.llm):
+            tb = self._toolbox()
+            tools = tools_for_task(task)
+            try:
+                # "required": evolution must always report something; some
+                # local models otherwise answer in fenced JSON prose instead of
+                # calling tools even when the schema is attached.
+                resp = self.llm.chat_tools(msgs, tools, task=task, tool_choice="required")
+                if not resp.get("tool_calls"):
+                    content = str(resp.get("content") or "").strip()
+                    parsed = None
+                    if "{" in content:
+                        try:
+                            parsed = parse_json_loose(content)
+                        except Exception:  # noqa: BLE001
+                            parsed = None
+                    if isinstance(parsed, dict) and isinstance(parsed.get("evolution"), dict):
+                        ev = dict(parsed["evolution"])
+                        ev["changes"] = parsed.get("changes") or ev.get("changes") or []
+                        parsed = ev
+                    data = parsed if isinstance(parsed, dict) else tb.evolve_to_data(resp)[0]
+                else:
+                    data, errors = tb.evolve_to_data(resp)
+                    if errors:
+                        fb = tb.feedback_messages(msgs, resp, errors)
+                        resp2 = self.llm.chat_tools(fb, tools, task=task,
+                                                    tool_choice="required")
+                        if resp2.get("tool_calls") or str(resp2.get("content") or "").strip():
+                            data = tb.evolve_to_data(resp2)[0]
+                return self._apply(lod, node, tick, data, elapsed_hours=elapsed_hours)
+            except ToolsUnsupported:
+                pass
+        fb_msgs = prompts.build(self.wm.world_bible(),
+                                text + prompts.legacy_hint(task))
+        data = self.llm.json(fb_msgs, task=task, default={})
         return self._apply(lod, node, tick, data, elapsed_hours=elapsed_hours)
 
     def _scope_desc(self, lod: int, node: dict) -> str:
@@ -222,6 +279,19 @@ class EvolutionEngine:
         else:
             bits.append(f"天气：{data.get('weather','')}")
             bits.append("地物：" + "、".join(f.get("name", "") for f in data.get("features", [])[:3]))
+        if lod != LOD_CHUNK:
+            # high-LOD deltas may only *move/add* concrete entities inside chunks
+            # that actually exist; show the model exactly which boxes are legal
+            chunks = self.store.nodes_in_rect(self.world_id, LOD_CHUNK,
+                                              node["x"], node["y"],
+                                              node["x"] + node["w"] - 1,
+                                              node["y"] + node["h"] - 1)
+            if chunks:
+                bits.append("已生成地块（new_object/new_npc 的坐标必须落在其中）：" + "；".join(
+                    f"{c['name']}[{c['x']},{c['y']}..{c['x'] + c['w'] - 1},{c['y'] + c['h'] - 1}]"
+                    for c in chunks[:8]))
+            else:
+                bits.append("本范围内尚无已生成地块：禁止 new_object/new_npc，只写既有实体/关系/事件")
         if lod in (LOD_WORLD, LOD_REGION):
             rels = self.store.list_relations(self.world_id, kind="nation", limit=8)
             if rels:
@@ -257,7 +327,8 @@ class EvolutionEngine:
             if ev["lod"] >= lod:
                 continue
             if ev["node_id"] in node_ids or ev["lod"] == LOD_WORLD:
-                picked.append(ev)
+                if (ev.get("summary") or "").strip():
+                    picked.append(ev)
         picked = picked[:self.max_higher_events]
         if not picked:
             return "（近期无更高层级的重大演化）"
@@ -276,12 +347,35 @@ class EvolutionEngine:
             parts = []
             if picks:
                 # destroyed things are shown as ruins so the model stops
-                # re-announcing their destruction or treating them as intact
-                parts.append("物体：" + "；".join(
-                    f"{'[已毁]' if not o.get('alive') else ''}#{o['id']}[{o['x']},{o['y']}]"
-                    f"{o['name']}({o['kind']})" for o in picks))
+                # re-announcing their destruction or treating them as intact.
+                # Old descriptions are included as baselines: a rewrite
+                # ("水面较此前降低") may only refer to something actually shown.
+                def _obj_line(o: dict) -> str:
+                    head = (f"{'[已毁]' if not o.get('alive') else ''}#{o['id']}"
+                            f"[{o['x']},{o['y']}]{o['name']}({o['kind']})")
+                    desc = str(o.get("desc") or "").strip()
+                    if desc:
+                        head += f"：{desc[:70]}"
+                    prev = str((o.get("state") or {}).get("last_desc") or "").strip()
+                    if prev and prev not in desc:
+                        head += f"（旧貌：{prev[:40]}）"
+                    return head
+                parts.append("物体：" + "；".join(_obj_line(o) for o in picks))
             if npcs:
                 parts.append("NPC：" + "；".join(self._npc_line(n) for n in npcs))
+            # tiles the model previously rewrote (desc/detail) are shown as
+            # baselines too, so a tile rewrite cannot invent a prior state
+            tiles = [t for t in self.store.list_tiles(
+                self.world_id, cx, cy, cx + 15, cy + 15)
+                if str(t.get("desc") or "").strip()
+                or str((t.get("data") or {}).get("detail") or "").strip()]
+            if tiles:
+                def _tile_line(t: dict) -> str:
+                    d = str(t.get("desc") or "").strip()
+                    det = str((t.get("data") or {}).get("detail") or "").strip()
+                    extra = f"；细节：{det[:50]}" if det and det not in d else ""
+                    return f"[{t['x']},{t['y']}]{t.get('name') or t.get('terrain')}：{d[:70] or det[:70]}{extra}"
+                parts.append("有描写的格子：" + "；".join(_tile_line(t) for t in tiles[:8]))
             return "\n".join(parts)
         if lod == LOD_ZONE:
             subs = self.store.nodes_in_rect(self.world_id, LOD_CHUNK, node["x"], node["y"],
@@ -336,6 +430,11 @@ class EvolutionEngine:
                 if self.logger:
                     self.logger.debug("skip change %s: %s", ch, exc)
 
+        # one optional new concept term per world (F-53)
+        gadd = data.get("glossary_add")
+        if isinstance(gadd, dict):
+            self._apply_glossary_add(gadd, tick)
+
         # world era can be updated directly
         if lod == LOD_WORLD and data.get("era"):
             self.store.update_world(self.world_id, era=str(data["era"])[:40], updated_tick=tick)
@@ -344,12 +443,17 @@ class EvolutionEngine:
         center_y = node["y"] + (node["h"] // 2)
         events = [ev for ev in (data.get("events") or [])[:4] if isinstance(ev, dict)]
         events = [ev for ev in events if str(ev.get("text") or "").strip()]
+        window_start = max(0, tick - elapsed_hours) if elapsed_hours > 0 else tick
         for i, ev in enumerate(events):
             # A catch-up covers many hours: spread its events across the window
             # instead of stamping them all at the same instant, otherwise the
-            # timeline reads as if everything happened simultaneously.
-            if elapsed_hours > 0 and len(events) > 1:
-                ev_tick = tick - elapsed_hours + int((i + 1) * elapsed_hours / (len(events) + 1))
+            # timeline reads as if everything happened simultaneously.  Clamp
+            # to [window_start, tick] so a leap from a fresh world can never
+            # stamp an event before day 1 / tick 0 or in the future.
+            if elapsed_hours > 0 and len(events) > 1 and tick > window_start:
+                span = tick - window_start
+                ev_tick = window_start + int((i + 1) * span / (len(events) + 1))
+                ev_tick = max(window_start, min(tick, ev_tick))
             else:
                 ev_tick = tick
             text = str(ev["text"]).strip()
@@ -363,8 +467,45 @@ class EvolutionEngine:
         self.store.commit()
         return created
 
+    def _apply_glossary_add(self, gadd: Dict[str, Any], tick: int) -> None:
+        """Persist an approved glossary_add onto the world data (bounds re-checked)."""
+        term = str(gadd.get("term") or "").strip().strip("「」『』\"'")[:16]
+        meaning = str(gadd.get("meaning") or "").strip()
+        if not term or not meaning or len(meaning) > MAX_MEANING_CHARS:
+            return
+        world = self.store.get_world(self.world_id) or {}
+        wdata = dict(world.get("data") or {})
+        raw = wdata.get("glossary")
+        if looks_like_terrain_labels(raw):
+            labels = dict(wdata.get("terrain_labels") or {})
+            labels.update({str(k): str(v) for k, v in raw.items()})
+            wdata["terrain_labels"] = labels
+            raw = {}
+        glossary = normalize_glossary(raw)
+        added = list(wdata.get("glossary_added") or [])
+        if len(added) >= GLOSSARY_ADD_LIMIT:
+            return
+        if len(glossary) >= MAX_GLOSSARY + GLOSSARY_ADD_LIMIT:
+            return
+        if term in glossary:
+            return
+        glossary[term] = meaning
+        added.append(term)
+        wdata["glossary"] = glossary
+        wdata["glossary_added"] = added
+        self.store.update_world(self.world_id, data=wdata, updated_tick=tick)
+        self.store.commit()
+        if self.logger:
+            self.logger.info("世界专名表新增：%s=%s", term, meaning)
+
     MAX_MOVE_PER_CHANGE = 2
     MAX_MOVE_PER_STEP = 3
+
+    def _materialized(self, x: int, y: int) -> bool:
+        """Is the chunk containing (x, y) generated at tile level?"""
+        cs = max(1, int(self.wm.chunk_size))
+        return self.store.get_node(self.world_id, LOD_CHUNK,
+                                   (x // cs) * cs, (y // cs) * cs) is not None
 
     def _apply_change(self, lod: int, node: dict, tick: int, ch: Dict[str, Any],
                       move_budget: Dict[int, int] | None = None) -> None:
@@ -373,8 +514,13 @@ class EvolutionEngine:
         if kind == "new_object":
             x, y = int(ch.get("x", -1)), int(ch.get("y", -1))
             if not self._in_scope(node, x, y):
+                self._fail(f"new_object ({x},{y}) 超出 {LOD_NAMES.get(lod, lod)} 范围，已拒绝")
+                return
+            if lod != LOD_CHUNK and not self._materialized(x, y):
+                self._fail(f"new_object「{str(ch.get('name', ''))[:20]}」落在未生成的地块 ({x},{y})，已拒绝")
                 return
             otype = normalize_kind(str(ch.get("kind", "object")))
+            solid = int(_OBJ_SOLID.get(otype, 0))
             name = str(ch.get("name", ""))[:30]
             desc = str(ch.get("desc", ""))[:200]
             # If something already died on this tile, transform that row instead
@@ -389,18 +535,22 @@ class EvolutionEngine:
                 state["last_desc"] = remnant.get("desc", "")
                 self.store.update_object(
                     remnant["id"], alive=1, name=name or remnant["name"], kind=otype,
-                    desc=desc or f"{remnant['name']}变化而来。", hp=0, state=state,
-                    updated_tick=tick)
+                    desc=desc or f"{remnant['name']}变化而来。", solid=solid, hp=0,
+                    state=state, updated_tick=tick)
                 self.store.add_event(self.world_id, tick, lod, node["id"], x, y, "transformation",
                                      "", {"action": "transformed", "actor": remnant["name"],
                                           "actor_id": remnant["id"], "into": name or otype},
                                      source="engine")
                 return
-            self.store.add_object(self.world_id, x, y, otype, name, desc, tick=tick)
+            self.store.add_object(self.world_id, x, y, otype, name, desc, solid=solid, tick=tick)
 
         elif kind == "new_npc":
             x, y = int(ch.get("x", -1)), int(ch.get("y", -1))
             if not self._in_scope(node, x, y):
+                self._fail(f"new_npc ({x},{y}) 超出 {LOD_NAMES.get(lod, lod)} 范围，已拒绝")
+                return
+            if lod != LOD_CHUNK and not self._materialized(x, y):
+                self._fail(f"new_npc「{str(ch.get('name', ''))[:20]}」落在未生成的地块 ({x},{y})，已拒绝")
                 return
             name = str(ch.get("name", "")).strip()[:20]
             if not name or self.store.find_npc_by_name(self.world_id, name):
@@ -439,17 +589,31 @@ class EvolutionEngine:
                 elif self.logger:
                     self.logger.info("rejected reposition of %s by (%d,%d) — too far for one step",
                                      npc["name"], dx, dy)
-            mood = str(ch.get("mood", "")).strip()[:16]
+            raw_mood = str(ch.get("mood", "")).strip()
             # models occasionally emit a placeholder ("无", "none") instead of an
-            # emotion; that is not a mood and must not overwrite a real one
-            if mood and mood.lower() not in _EMPTY_VALUES:
-                patch["mood"] = mood
+            # emotion, or invent labels like "wary_exhausted"; only the enum
+            # (or its Chinese aliases) may be stored, otherwise keep the old one
+            if raw_mood and raw_mood.lower() not in _EMPTY_VALUES:
+                canon = normalize_mood(raw_mood)
+                if canon:
+                    patch["mood"] = canon
+                else:
+                    self._fail(f"人物「{npc['name']}」的心情「{raw_mood[:16]}」不在情绪表内，已忽略")
+            state = dict(npc.get("state") or {})
+            state_dirty = False
             if ch.get("status"):
-                patch["status"] = str(ch["status"])[:24]
+                new_status = str(ch["status"])[:24]
+                old_status = str(npc.get("status") or "")
+                if new_status and new_status != old_status:
+                    if old_status:
+                        state["prev_status"] = old_status[:24]
+                    patch["status"] = new_status
+                    state_dirty = True
             note = str(ch.get("note", ""))[:80]
             if note:
-                state = dict(npc.get("state") or {})
                 state["last"] = note
+                state_dirty = True
+            if state_dirty:
                 patch["state"] = state
             patch["updated_tick"] = tick
             self.store.update_npc(npc["id"], **patch)
@@ -487,9 +651,27 @@ class EvolutionEngine:
             if not self._in_scope(node, x, y):
                 return
             terrain = normalize(str(ch.get("terrain", ""))) if ch.get("terrain") else None
+            desc = str(ch.get("desc", ""))[:200]
+            tile = self.store.get_tile(self.world_id, x, y) or {}
+            old_data = dict(tile.get("data") or {})
+            old_desc = str(tile.get("desc") or old_data.get("detail") or "").strip()
+            if desc and old_desc and "原为" not in desc:
+                base_prev = old_desc.split("（原为：")[0]
+                desc = f"{desc[:120]}（原为：{base_prev[:60]}）"
+            # the old terrain's detail text must not survive a terrain rewrite;
+            # if the model gave neither desc nor detail, keep what was there.
+            raw_detail = ch.get("detail", ch.get("desc"))
+            data_obj = dict(tile.get("data") or {})
+            if raw_detail is not None:
+                detail = str(raw_detail)[:200]
+                if detail:
+                    data_obj["detail"] = detail
+                else:
+                    data_obj.pop("detail", None)
             self.store.update_tile_fields(self.world_id, x, y,
                                           terrain=terrain,
-                                          desc=str(ch.get("desc", ""))[:200] or None,
+                                          desc=desc or None,
+                                          data=data_obj,
                                           updated_tick=tick)
 
         elif kind == "relation":
@@ -498,8 +680,10 @@ class EvolutionEngine:
             a_name = str(ch.get("a_name", "")).strip()[:32]
             b_name = str(ch.get("b_name", "")).strip()[:32]
             if a_kind not in ("nation", "npc") or b_kind not in ("nation", "npc"):
+                self._fail(f"关系端点类型必须是 npc 或 nation（收到 {a_kind or '？'}/{b_kind or '？'}），已拒绝")
                 return
             if not self._entity_exists(a_kind, a_name) or not self._entity_exists(b_kind, b_name):
+                self._fail(f"关系 {a_name or '？'}→{b_name or '？'} 被拒：一方并不存在")
                 return
             self.store.upsert_relation(
                 self.world_id, a_kind, a_name, b_kind, b_name,
@@ -510,13 +694,17 @@ class EvolutionEngine:
 
         elif kind == "memory":
             name = str(ch.get("name", "")).strip()
-            npc = self.store.find_npc_by_name(self.world_id, name) if name else None
+            npc = self._npc_any(name) if name else None
             if not npc:
+                self._fail(f"记忆被拒：人物「{name or '（空）'}」并不存在")
+                return
+            about = str(ch.get("about", "")).strip()[:32]
+            if about and not self._about_exists(about):
+                self._fail(f"记忆被拒：涉及的人或地「{about}」并不存在")
                 return
             self.store.add_memory(self.world_id, npc["id"], tick,
                                   str(ch.get("kind", "fact"))[:16],
-                                  str(ch.get("text", ""))[:200],
-                                  about=str(ch.get("about", ""))[:32])
+                                  str(ch.get("text", ""))[:200], about=about)
             self.store.prune_memories(npc["id"], keep=12)
 
         elif kind == "patch":
@@ -590,9 +778,12 @@ class EvolutionEngine:
         long since scrolled past the previous occurrence.
         """
         bits = [f"[{n['name']}@{n['x']},{n['y']},{n['role']},HP{n['hp']}/{n['hp_max']},"
-                f"心情{n['mood']}"]
+                f"心情{mood_label(n.get('mood')) or '平静'}"]
         if n.get("status"):
             bits.append(f"状态{n['status']}")
+            prev_status = str((n.get("state") or {}).get("prev_status") or "").strip()
+            if prev_status and prev_status not in str(n["status"]) and "原为" not in str(n["status"]):
+                bits.append(f"(旧状态：{prev_status[:24]})")
         if n.get("appearance"):
             bits.append(f"外貌{n['appearance'][:24]}")
         line = "".join(bits) + "]"
@@ -605,17 +796,47 @@ class EvolutionEngine:
         mem = self.store.npc_memories(n["id"], 1)
         if mem:
             line += f"(记得：{mem[0]['text'][:30]})"
-        prior = self.store.events_mentioning(self.world_id, n["name"], limit=2)
+        prior = [e for e in self.store.events_mentioning(self.world_id, n["name"], limit=4)
+                 if (e.get("summary") or "").strip()][-2:]
         if prior:
             line += "。近事：" + "；".join(e["summary"][:44] for e in prior)
         return line[:220]
+
+    def _npc_any(self, name: str) -> Optional[dict]:
+        if not name:
+            return None
+        row = self.store.conn.execute(
+            "SELECT * FROM npcs WHERE world_id=? AND name=? ORDER BY alive DESC, id LIMIT 1",
+            (self.world_id, name),
+        ).fetchone()
+        if row is None:
+            return None
+        return self.store._npc(row) if hasattr(self.store, "_npc") else dict(row)
+
+    def _about_exists(self, about: str) -> bool:
+        about = str(about or "").strip()
+        generic = {"玩家", "旅人", "你", "自己", "我", "此地", "这里", "世界", "众人",
+                   "所有人", "村子", "村庄", "城镇", "这片土地", "附近", "周围"}
+        if not about or about in generic:
+            return True
+        for sql in (
+            "SELECT name FROM npcs WHERE world_id=? AND name=?",
+            "SELECT name FROM nations WHERE world_id=? AND name=?",
+            "SELECT name FROM objects WHERE world_id=? AND name=?",
+            "SELECT name FROM nodes WHERE world_id=? AND name=?",
+            "SELECT title AS name FROM story WHERE world_id=? AND title=?",
+        ):
+            if self.store.conn.execute(sql, (self.world_id, about)).fetchone():
+                return True
+        player = self.store.get_player(self.world_id) or {}
+        return about == str(player.get("name") or "旅人")
 
     def _entity_exists(self, kind: str, name: str) -> bool:
         if not name:
             return False
         if kind == "nation":
             return self.store.get_nation(self.world_id, name) is not None
-        return self.store.find_npc_by_name(self.world_id, name) is not None
+        return self._npc_any(name) is not None
 
     def _in_scope(self, node: dict, x: int, y: int) -> bool:
         return node["x"] <= x < node["x"] + node["w"] and node["y"] <= y < node["y"] + node["h"]

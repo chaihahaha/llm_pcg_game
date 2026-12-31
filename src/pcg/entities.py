@@ -171,7 +171,12 @@ def record_aggression(store: Store, world_id: int, attacker: str, npc: dict, dam
     store.commit()
 
 
-_TALK_BLOCKED = {"昏睡", "昏迷", "重伤昏迷", "死亡", "已逝", "被缚", "被俘"}
+# canonical English conditions are stored by the sim; Chinese ones are legacy
+# saves / model-authored statuses and stay blocked for compatibility
+_TALK_BLOCKED = {
+    "sleeping", "unconscious", "fainted", "coma", "collapsed", "dead",
+    "昏睡", "昏迷", "重伤昏迷", "死亡", "已逝", "被缚", "被俘",
+}
 
 
 def can_talk(store: Store, world_id: int, npc: dict) -> Tuple[bool, str]:

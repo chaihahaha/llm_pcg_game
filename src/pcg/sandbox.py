@@ -84,6 +84,13 @@ def _validate(tree: ast.AST, source: str) -> Optional[str]:
                 return f"不允许调用：{func.id}"
             if not isinstance(func, (ast.Name, ast.Attribute, ast.Lambda, ast.Subscript)):
                 return "不允许的调用形式"
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) \
+                and not isinstance(node.value, bool) and abs(node.value) > MAX_INT_LITERAL:
+            return "整数常量过大（防止一次分配大量内存）"
+        if isinstance(node, ast.Pow):
+            return "不允许幂运算（防止 10**9 这类爆炸）"
+        if isinstance(node, (ast.LShift, ast.RShift)):
+            return "不允许位移运算（防止一次分配大量内存）"
     return None
 
 

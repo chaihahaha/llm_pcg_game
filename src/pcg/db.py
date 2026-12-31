@@ -908,7 +908,8 @@ class Store:
         self.conn.execute("UPDATE events SET summary=? WHERE id=?", (text[:200], event_id))
 
     def recent_events(self, world_id: int, lods: Sequence[int] | None = None, limit: int = 20,
-                      node_ids: Sequence[int] | None = None, kinds: Sequence[str] | None = None) -> List[dict]:
+                      node_ids: Sequence[int] | None = None, kinds: Sequence[str] | None = None,
+                      by_tick: bool = False) -> List[dict]:
         q = "SELECT * FROM events WHERE world_id=?"
         params: List[Any] = [world_id]
         if lods:
@@ -920,7 +921,10 @@ class Store:
         if kinds:
             q += " AND kind IN (%s)" % ",".join("?" * len(kinds))
             params += list(kinds)
-        q += " ORDER BY id DESC LIMIT ?"
+        # by_tick orders by when it happened in-world, not when the row was
+        # inserted (evolved/narrated events can be back-dated or rewritten)
+        q += (" ORDER BY tick DESC, id DESC LIMIT ?" if by_tick
+              else " ORDER BY id DESC LIMIT ?")
         params.append(limit)
         rows = self.conn.execute(q, params).fetchall()
         out = []
@@ -931,11 +935,19 @@ class Store:
         return out
 
     def events_mentioning(self, world_id: int, name: str, limit: int = 6) -> List[dict]:
+        """Events whose prose *or* structured data mentions ``name``.
+
+        Un-narrated engine facts have an empty summary; their actor/target live
+        in data_json, so a summary-only search made memories vanish right up
+        until the narrator happened to write them.
+        """
         if not name:
             return []
+        like = f"%{name}%"
         rows = self.conn.execute(
-            "SELECT * FROM events WHERE world_id=? AND summary LIKE ? ORDER BY id DESC LIMIT ?",
-            (world_id, f"%{name}%", limit),
+            "SELECT * FROM events WHERE world_id=? AND (summary LIKE ? OR data_json LIKE ?)"
+            " ORDER BY id DESC LIMIT ?",
+            (world_id, like, like, limit),
         ).fetchall()
         out = []
         for r in rows:

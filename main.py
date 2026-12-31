@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Entry point.
 
-    python main.py --new                 # 用本机 127.0.0.1:8080 的模型新建世界
+    python main.py --new                 # 用配置里的本地模型新建世界（默认 127.0.0.1:8080）
+    python main.py --new --genre folklore --hint "多写庙会与宗族"   # 指定题材与额外要求
     python main.py --new --mock          # 不联网，用确定性 Mock 后端（快速试玩）
     python main.py --load                # 继续最近的存档
     python main.py --script scripts/demo.txt   # 非交互跑一段指令
@@ -26,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--world-id", type=int, default=None, help="指定要加载的世界 id")
     p.add_argument("--seed", type=int, default=None, help="世界种子")
     p.add_argument("--hint", type=str, default="", help="给世界生成器的额外要求")
+    p.add_argument("--genre", type=str, default=None,
+                   help="世界题材：frontier/folklore/age_of_sail/industrial/eastern/post_ruin/auto")
     p.add_argument("--db", type=str, default=None, help="数据库路径（默认 data/world.db）")
     p.add_argument("--config", type=str, default=None, help="配置文件路径")
     p.add_argument("--mock", action="store_true", help="强制使用确定性 Mock 后端（不访问 LLM）")
@@ -53,14 +56,20 @@ def main(argv=None) -> int:
     game.auto_story = not args.no_story
     try:
         if args.new or not args.load and args.world_id is None and not _has_world(game):
-            world = game.new_world(seed=args.seed, hint=args.hint)
-            print(f"已创建世界：{world['name']}（{world['era']}）")
-            print(f"魔法：{world['data'].get('magic_system','')}")
-            print(f"科技：{world['data'].get('tech_baseline','')}")
+            world = game.new_world(seed=args.seed, hint=args.hint, genre=args.genre)
+            from pcg import prompts
+            from pcg.genres import get_genre
+            preset = get_genre(prompts.world_field(world, "genre", ""))
+            print(f"已创建世界：{world['name']}（{world['era']}）"
+                  + (f"｜题材：{preset['label']}" if preset else ""))
+            print(f"叙事前提：{prompts.world_field(world, 'premise', '')}")
+            print(f"魔法：{prompts.world_field(world, 'magic_system', '')}")
+            print(f"科技：{prompts.world_field(world, 'tech_baseline', '')}")
             print(f"概要：{world['summary']}")
             backend = game.llm.backend_name
+            base_url = str(cfg.get("llm", {}).get("base_url", ""))
             print(f"LLM 后端：{backend}"
-                  + ("" if backend == "http" else "（未连接到 127.0.0.1:8080，使用确定性模拟）"))
+                  + ("" if backend == "http" else f"（未连接到 {base_url}，使用确定性模拟）"))
         else:
             world = game.load_world(args.world_id)
             game.check_backend_matches()

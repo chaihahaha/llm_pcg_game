@@ -16,14 +16,15 @@ SYSTEM = (
     "你是一个开放世界沙盒生成与推演引擎，服务于一个文字 roguelike 游戏。"
     "世界的历史演化、国家、民族、魔法、科技、矿产、农业、天气、地点描述与人物对话都由你决定。\n"
     "硬性要求：\n"
-    "1) 只输出一个 JSON 对象，不要输出 markdown 代码块、不要解释、不要多余文字。\n"
+    "1) 若本次任务提供了工具，就用工具调用表达结构化操作，把给玩家看的叙事放在普通回复文本里；"
+    "未提供工具或工具不可用时，只输出一个 JSON 对象，不要 markdown 代码块、不要解释、不要多余文字。\n"
     "2) 所有自然语言文本使用简体中文；描述要具体、感官化、有细节，避免空洞套话。\n"
     "3) 保持与前文设定的世界观、地理、人物、历史一致；不要引入与既有设定矛盾的元素。\n"
-    "4) 名字要独特且符合当地文化语感，避免直接使用现实国家或真实人名。\n"
-    "5) 数值必须在你被要求的范围内，字段名必须与要求的 schema 完全一致。\n"
+    "4) 名字与文风：国名/地名/族名用常见汉字组合，符合题材语感，避免直接使用现实国家或真实人名；"
+    "不要堆砌生造词根或伪科学术语；所有非日常专名都必须有通俗解释并来自世界专名表，描述写玩家能懂的动作、物件与利害。\n"
+    "5) 数值和枚举必须遵守工具参数或字段说明，不要越界。\n"
     "6) 若某项信息未知，给出合理且克制的推断，不要写“未知”“无法确定”。\n"
 )
-
 
 def build(world_bible: str, task_text: str) -> List[dict]:
     """Assemble the message list.  Prefix order is stable for prompt caching."""
@@ -34,15 +35,64 @@ def build(world_bible: str, task_text: str) -> List[dict]:
     return messages
 
 
+def world_field(world: Dict[str, Any], key: str, default: str = "") -> str:
+    """Read a world-bible field consistently.
+
+    ``Store.get_world`` keeps generated fields (magic_system, tech_baseline,
+    cosmology, ...) inside ``world["data"]``; older callers/tests sometimes
+    pass a flat dict.  The bible used to read only the top level, so those two
+    lines were always empty in every prompt.
+    """
+    data = world.get("data") if isinstance(world, dict) else None
+    if isinstance(data, dict):
+        val = data.get(key)
+        if val not in (None, ""):
+            return str(val)
+    if isinstance(world, dict):
+        val = world.get(key)
+        if val not in (None, ""):
+            return str(val)
+    return default
+
+
 def world_bible(world: Dict[str, Any], nations: Sequence[Dict[str, Any]], extra: str = "") -> str:
-    """Compact, stable digest of the top LOD.  Bounded to ~320 tokens."""
-    lines = [
-        "[世界圣经]",
-        f"世界名：{world.get('name','')}｜纪元：{world.get('era','')}",
-        f"魔法体系：{str(world.get('magic_system',''))[:80]}",
-        f"科技基线：{str(world.get('tech_baseline',''))[:80]}",
-        f"世界概要：{str(world.get('summary',''))[:160]}",
-    ]
+    """Compact, stable digest of the top LOD (genre + glossary + constraints)."""
+    from .genres import (get_genre, looks_like_terrain_labels, normalize_glossary,
+                         normalize_touchstones)
+
+    data = world.get("data") if isinstance(world, dict) and isinstance(world.get("data"), dict) else {}
+    lines = ["[世界圣经]"]
+    genre_key = world_field(world, "genre", "").strip()
+    preset = get_genre(genre_key) if genre_key else None
+    if preset:
+        lines.append(
+            f"题材：{preset['label']}｜技术上限：{preset['tech_cap'][:60]}"
+            f"｜魔法上限：{preset['magic_cap'][:60]}")
+    lines.append(f"世界名：{world.get('name','')}｜纪元：{world.get('era','')}")
+    premise = world_field(world, "premise", "").strip()
+    if premise:
+        lines.append(f"前提：{premise[:50]}")
+    lines.append(f"魔法体系：{world_field(world, 'magic_system')[:80]}")
+    lines.append(f"科技基线：{world_field(world, 'tech_baseline')[:80]}")
+    lines.append(f"世界概要：{str(world.get('summary',''))[:160]}")
+    tension = world_field(world, "tension", "").strip()
+    if tension:
+        lines.append(f"核心矛盾：{tension[:60]}")
+    hook = world_field(world, "player_hook", "").strip()
+    if hook:
+        lines.append(f"玩家来历：{hook[:60]}")
+    touch = normalize_touchstones(data.get("touchstones")) if data else []
+    if not touch and isinstance(world, dict):
+        touch = normalize_touchstones(world.get("touchstones"))
+    if touch:
+        lines.append("文化锚点：" + "、".join(touch[:3]))
+    raw_gl = data.get("glossary") if data else world.get("glossary") if isinstance(world, dict) else None
+    if looks_like_terrain_labels(raw_gl):
+        raw_gl = None
+    glossary = normalize_glossary(raw_gl)
+    if glossary:
+        lines.append("专名表（只能用这些专名与常见日常汉语）：" + "；".join(
+            f"{k}={v}" for k, v in list(glossary.items())[:6]))
     if nations:
         ns = "；".join(
             f"{n.get('name','')}({n.get('race','')},{n.get('gov','')},科技{n.get('tech','')},"
@@ -51,25 +101,64 @@ def world_bible(world: Dict[str, Any], nations: Sequence[Dict[str, Any]], extra:
         lines.append(f"主要国家：{ns}")
     if extra:
         lines.append(extra)
+    lines.append(
+        "用词约束：专有名词只能使用专名表、既有名录与常见日常汉语；"
+        "禁止新造未入表的术语，禁止堆砌生造词根；不得超出题材的技术/魔法上限。"
+        if preset else
+        "用词约束：专有名词只能使用既有专名与常见日常汉语；禁止新造未入表的术语或堆砌生造词根。")
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- generation
 
-def world_task(seed: int, hint: str = "") -> str:
+def world_task(seed: int, hint: str = "", genre: str = "frontier",
+               feedback: Any = "") -> str:
+    from .genres import resolve_genre
+
+    key, preset = resolve_genre(genre, seed)
+    fb = ""
+    if feedback:
+        reasons = (list(feedback) if isinstance(feedback, (list, tuple))
+                   else [str(feedback)])
+        fb = ("\n【上一次输出的问题】\n- " + "\n- ".join(str(r) for r in reasons)
+              + "\n请逐条修正这些问题，然后重新输出完整 JSON；不要省略字段。\n")
     return (
-        f"[[TASK:world]][[SEED:{seed}]]\n"
-        "请从零创造一个原创奇幻世界。"
-        + (f"\n额外要求：{hint}" if hint else "")
-        + "\n输出 JSON："
-        '{"name":"世界名(2-4字)","era":"当前纪元名","cosmology":"宇宙观/世界起源(30-60字)",'
-        '"magic_system":"魔法体系与代价(40-80字)","tech_baseline":"主流科技水平(20-40字)",'
-        '"summary":"世界现状(60-120字)","nations":[{"name":"国名","race":"主体民族",'
+        f"[[TASK:world]][[GENRE:{key}]][[SEED:{seed}]]\n"
+        "请按以下题材设定创造一个玩家容易理解、有戏剧张力的世界（不是术语谜语）：\n"
+        f"题材：{preset['label']}——{preset['summary']}\n"
+        f"技术上限：{preset['tech_cap']}\n"
+        f"魔法上限：{preset['magic_cap']}\n"
+        f"熟悉锚点参考：{'、'.join(preset['anchors'])}\n"
+        f"叙事基调：{preset['tone']}\n"
+        f"禁用词根（不得出现在世界名、国名、族名、专名表、前提与锚点里）："
+        f"{'、'.join(preset['forbidden_roots'])}\n"
+        "命名与文风规则：\n"
+        "1) 国名/地名/族名用常见汉字自然组合，像玩家耳熟能详的叫法；同一字根不得复用在两个以上国名。\n"
+        "2) 不要堆砌生造词；所有非日常专名都必须列入 glossary，每个解释严格 ≤12 字"
+        "（建议 6-10 字，如“乡里供奉的无名石龛”）；超过 12 字会被判不合格。\n"
+        "3) 描述写玩家能懂的具体动作、物件、利害与生活细节"
+        "（如“北境三郡连年歉收，盐价翻了三倍”），不要写“裂辉指数式衰减”这类看不懂的伪术语。\n"
+        + (f"额外要求：{hint}\n" if hint else "")
+        + fb
+        + "\n输出 JSON（只输出一个对象）："
+        '{"name":"世界名(2-5字，常见汉字)","era":"当前纪元名(2-6字)",'
+        '"premise":"一句话通俗前提(≤40字，白话，不许生造词)",'
+        '"glossary":{"专名1":"≤12字解释","专名2":"≤12字解释"},'
+        '"touchstones":["熟悉文化锚点1","文化锚点2","文化锚点3"],'
+        '"tension":"当前核心矛盾(1句，≤40字)","player_hook":"玩家为何在此(1句，≤40字)",'
+        '"cosmology":"世界起源/民间信仰(30-60字)",'
+        '"magic_system":"魔法体系与代价(40-80字，不得超出题材上限)",'
+        '"tech_baseline":"主流科技水平(20-40字，不得超出题材上限)",'
+        '"summary":"世界现状(60-120字，写清普通人的处境)",'
+        '"nations":[{"name":"国名(2-5字，常见汉字)","race":"主体民族",'
         '"gov":"政体","tech":"科技标签(2-4字)","magic":"魔法亲和(2-6字)",'
         '"resources":["矿产或农产品"],"summary":"国家概要(20-40字)","capital_x":整数,"capital_y":整数}],'
         '"relations":[{"a":"国名A","b":"国名B","kind":"敌对|盟友|贸易|冷战|朝贡|世仇",'
         '"value":-5到5的整数,"note":"关系由来(15-30字)"}]}\n'
-        "nations 数量 3-5 个，capital 坐标范围 0-600。"
+        "glossary 给 1-5 个非日常专名，第一项必须是最核心的超自然（或最独特）概念；"
+        "其余只给玩家必须知道的地名、组织或独特事物。\n"
+        "touchstones 给 3 个熟悉的文化锚点（如 秋收/驿道/盐税/商帮/庙会/矿工工会）。\n"
+        "nations 数量 3-5 个，capital 坐标范围 0-600；同一字根不得复用在两个以上国名。\n"
         "relations 给出 3-6 条国家之间的关系边，a/b 必须是上面 nations 里的国名。"
     )
 
@@ -114,7 +203,7 @@ def chunk_task(seed: int, zone: Dict[str, Any], cx: int, cy: int, size: int) -> 
         f"附近地名：{feats or '无'}\n"
         f"生成其中一块 {size}x{size} 的地块（左上角世界坐标 {cx},{cy}）。"
         f"用 {size}x{size} 的网格（x 向右 0-{maxc}，y 向下 0-{maxc}）描述地貌。输出 JSON："
-        '{"summary":"地块概要(30-60字)","weather":"当前天气(4-10字)",'
+        '{"name":"地块地名(2-6字，像真实地名)","summary":"地块概要(30-60字)","weather":"当前天气(4-10字)",'
         '"patches":[{"terrain":"地形名","x":0,"y":0,"w":8,"h":16},'
         '{"terrain":"地形名","x":8,"y":0,"w":8,"h":9}],'
         '"features":[{"x":0,"y":0,"kind":"rock|ruin|plant|arcane|water|building","name":"名称","desc":"描述(15-35字)"}],'
@@ -124,6 +213,7 @@ def chunk_task(seed: int, zone: Dict[str, Any], cx: int, cy: int, size: int) -> 
         '"relations":[{"a":"人名","b":"另一个人名或国名","kind":"盟友|敌对|亲属|债主|师徒|雇主|同乡",'
         '"value":-5到5,"note":"关系由来(10-25字)"}],'
         '"terrain_names":{"用到的地形字符":"本地叫法(2-6字)"}}\n'
+        "请给这块地起一个 2-6 字的中文地名（name 字段），不要用“地块 x,y”这类编号。\n"
         f"patches 为 3-6 个矩形地块，x/y 是左上角坐标(0-{maxc})，w/h 至少 2，"
         "矩形可重叠（后面的覆盖前面的），未覆盖处会按主导地形自动填充。"
         f"地形名只能取：{legend_text()}\n"
@@ -158,19 +248,26 @@ def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
                 bbox: Tuple[int, int, int, int] | None = None,
                 scope_history: str = "") -> str:
     tile_rule = (
-        "允许 type=tile 修改单格地形（谨慎使用，最多 1 处）。"
-        if allow_tiles else "不要修改单格地形。"
+        "本层允许用 tile 改动单格地形（谨慎使用，最多 1 处）。"
+        if allow_tiles else "本层不要改动单格地形。"
     )
     leap = ""
     if period_hours and elapsed_hours > period_hours * 3 // 2:
-        skipped = max(1, elapsed_hours // max(1, period_hours))
+        now_tick = max(0, (int(day) - 1) * 24 + int(hour))
+        start_tick = max(0, now_tick - int(elapsed_hours))
+        start_day = start_tick // 24 + 1
+        end_day = max(1, now_tick // 24 + 1)
+        days_text = f"{elapsed_hours / 24:.1f}".rstrip("0").rstrip(".")
         leap = (
-            f"⚠ 本层上一次演化到现在已经过去 {elapsed_hours} 小时（约 {skipped} 个周期），"
-            "玩家不在场。请一次性推演这段时间的**累积**变化：可以有多次兴衰、"
-            "渐进式的恶化或恢复、人口的迁移、关系的变化；不要只描写一瞬间的小事。"
+            f"⚠ 本层上一次演化到现在已过去 {days_text} 天（{elapsed_hours} 小时），"
+            f"从第 {start_day} 天到第 {end_day} 天。玩家不在场。请一次性推演这段时间的**累积**变化："
+            "可以有多次兴衰、渐进式的恶化或恢复、人口的迁移、关系的变化；不要只描写一瞬间的小事。"
             "summary 要概括这段时期的整体走向。"
-            "这段时间跨度很大，events 至少给 2 条，分别落在不同阶段（早期/中期/后期），"
-            "不要把所有事情都写成「现在」发生的。\n"
+            "这段时间跨度很大，events 至少给 2 条，按时间先后**从早到晚**排列，"
+            "分别落在第 "
+            f"{start_day} 天到第 {end_day} 天之间的不同阶段；系统会按这个顺序分配时间戳。"
+            "不要把所有事情都写成「现在」发生的，也不得提及第 "
+            f"{end_day + 1} 天及以后的事。\n"
         )
     scope_line = ""
     if bbox:
@@ -188,46 +285,20 @@ def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
         f"【本层近期历史】{local_digest or '无'}\n"
         f"【更高层级(LOD 更高)的演化结果】{higher_digest or '无'}\n"
         f"【相邻对象现状】{neighbor_digest or '无'}\n"
-        "请推演本层下一个时间步的变化。必须与更高层级的历史走向自洽（例如高层的战争/灾荒/魔力潮汐"
-        "应当在这里留下痕迹）。变化要小而具体，避免每步都发生剧变。输出 JSON："
-        '{"summary":"更新后的本层概要(30-80字)","history":"更新后的本层往事摘要(60-150字，'
-        '承接已有往事、保留尚未解决的事与已离场/已解散的组织，只做滚动合并)",'
-        '"weather":"天气(可为空字符串)",'
-        '"events":[{"kind":"politics|economy|magic|weather|wildlife|conflict|discovery","text":"事件描述(20-50字)"}],'
-        '"changes":[{"type":"new_object","x":整数,"y":整数,"kind":"物体类型","name":"名称","desc":"描述"},'
-        '{"type":"new_npc","x":整数,"y":整数,"name":"人名","race":"民族","role":"身份","personality":"性格"},'
-        '{"type":"npc","name":"已有NPC名","hp_delta":整数,"move":[dx,dy],"mood":"情绪",'
-        '"status":"当前处境（如 昏迷/重伤/潜逃中/被俘/正常，无变化则省略）","note":"发生了什么"},'
-        '{"type":"object","id":整数,"destroyed":true},'
-        '{"type":"tile","x":整数,"y":整数,"terrain":"地形名","desc":"变化描述"},'
-        '{"type":"relation","a_kind":"nation|npc","a_name":"名字","b_kind":"nation|npc","b_name":"名字",'
-        '"kind":"盟友|敌对|贸易|债主|亲属|师徒|世仇","value":-5到5,"note":"关系变化原因(15-30字)"},'
-        '{"type":"memory","name":"NPC名","kind":"fact|promise|grudge|debt|goal","text":"该NPC此后会记住的事"},'
-        '{"type":"patch","patch_kind":"rule|hook|code","key":"规则名","value":值,'
-        '"hook":"钩子名","expr":"lambda ctx: ...","source":"python代码","reason":"何种力量改写了世界法则"}]}\n'
-        "type=patch 只用于**改写世界法则**级别的事件（上古诅咒、神谕、魔法灾害等）；"
-        "它会真实改变游戏程序的行为，因此必须罕见（大多数时间步不要产出）且有明确剧情依据。\n"
-        f"events 0-3 条，changes 0-4 条（可以只有 events）。{tile_rule}"
-        "★ 所有 x/y 一律使用【世界坐标】（与上面给出的范围、以及相邻对象的坐标同一坐标系），"
-        "不要使用 0-15 之类的地块内局部坐标；越界的改动会被丢弃。"
-        "relation / memory 里出现的名字必须是【本层对象】或【相邻对象现状】里已有的名字，不要发明新名字。"
-        "关系变化要克制：没有明确事件支撑就不要改动关系。"
-        "★ NPC 的 name/race/role/appearance 是身份，**任何情况下都不得更改**；"
-        "填入 memory 的内容必须与该 NPC 的身份与既往经历一致（不要一会儿是矿商一会儿是情报贩子）。"
-        "★ 已经撤离、死亡、解散、被摧毁的人或组织，不得在后续事件里当作仍在此地正常活动；"
-        "若要重新登场，必须先用 new_npc/new_object 说明其如何回来。"
-        "★ 描述新物体时不得与其所在坐标的地形/既有物体矛盾（不要把一个东西说成在别处）。"
-        "★ 本层是更大世界的一部分：若【更高层级】或【本层往事】里有大事（战争、灾荒、迁徙、魔力潮汐），"
-        "要让它们在本层留下可见的痕迹（逃难者经过、物价变化、巡逻加强、动物异常）。"
-        "★ 标着 [已毁] 的物体已经不存在了，不要再次宣告它被毁，也不要让它在事件里正常运转。"
-        "★ 事件必须对应你确实做出的 changes；没有做出改动就不要写相应的事件。"
-        "★ 物品/样本在人物之间转移时，必须用 memory（如\"我把星髓样本交给了薇拉\"）留痕，"
-        "否则后人无法解释它为何易主。"
-        "★ NPC 的行为必须符合其身份(role)与阵营：头目不会亲自做技术分析、士兵不会替敌国辩解，"
-        "除非档案里已经写明原因。"
-        "★ memory 只能记录**亲历或确证**的事，不要让人物凭猜测断言国家层面的阴谋或高层勾结。"
-        "★ 当一个物体被移动、摧毁或易主后，与它有关的 NPC 必须用新的 memory 更新认知"
-        "（例如\"结晶已不在原先的埋藏处\"），不要留下与现状冲突的旧记忆。"
+        "请推演本层下一个时间步的变化。必须**先单独调用一次 report_evolution** 上报更新后的 "
+        "summary/history/weather/events；如有具体改动，再调用 apply_changes 提交"
+        "（每条改动按 type 填字段，npc/memory 的 name 必须是既有 NPC 的名字，不是 id；"
+        "所有 x/y 一律使用【世界坐标】，越界会被拒绝）。没有改动时不要调用 apply_changes。"
+        "必须与更高层级的历史走向自洽，变化要小而具体、避免每步剧变；"
+        "事件必须对应实际做出的改动。\n"
+        f"{tile_rule}"
+        "只有改写世界法则级别的事件才用 patch 类改动（大多数时间步不要产出）。"
+        "relation/memory 里的名字必须是本层或相邻对象里已有的名字；"
+        "NPC 的身份字段不得更改，已死亡/已毁/已离场的对象不得当作仍在活动；"
+        "描述不得与坐标地形、既有物体或此前给出的旧描述矛盾；"
+        "改写旧状态时必须把旧状态一并写进新描述；"
+        "专有名词只能来自世界专名表（系统消息）与本层既有名称，禁止新造未入表的术语；"
+        "若剧情确实必须引入新的核心概念，最多用 glossary_add 新增 1 个。"
     )
 
 
@@ -235,10 +306,12 @@ def dialogue_task(seed: int, npc: Dict[str, Any], world_brief: str, place: str,
                   local_events: str, history: str, player_line: str, quest: str,
                   memories: str = "", relations: str = "", npc_history: str = "",
                   stance: str = "", constraints: str = "") -> str:
+    from .sim import mood_label
+    mood_txt = mood_label(npc.get("mood")) or "平静"
     return (
         f"[[TASK:dialogue]][[NPC:{npc.get('name','')}]][[SEED:{seed}]]\n"
         f"你扮演 NPC「{npc.get('name','')}」，{npc.get('race','')}，{npc.get('role','')}，"
-        f"性格：{npc.get('personality','')}，当前情绪：{npc.get('mood','平静')}"
+        f"性格：{npc.get('personality','')}，当前情绪：{mood_txt}"
         + (f"，当前处境：{npc.get('status')}" if npc.get("status") else "")
         + "。\n"
         + (f"你的固定外貌（不得改口、不得添加未记录的身体特征）：{npc.get('appearance')}\n"
@@ -253,19 +326,14 @@ def dialogue_task(seed: int, npc: Dict[str, Any], world_brief: str, place: str,
         + f"你们之前的对话：\n{history or '（初次见面）'}\n"
         f"玩家说：{player_line}\n"
         f"玩家当前任务：{quest or '暂无'}\n"
-        "用 NPC 的口吻回答（1-3 句，符合身份、性格与当地见闻，可以夹带线索或提出请求）。"
+        "用 NPC 的口吻在回复正文里回答（1-3 句，符合身份、性格与当地见闻，可以夹带线索或提出请求）。"
         "绝不能与上述记忆、亲历之事或先前对话矛盾；不要编造未记录的外貌特征，"
         "不要给出与记录不符的人数/伤亡数字；若玩家问到你不知道的事，就承认不知道。"
-        "★ 你只能谈论【本档案】里真实发生过的事。不得虚构玩家做过什么、看过什么方向、"
-        "说过什么话、去过哪里；如果你不知道，就说不知道或反问。\n"
-        "★ 不要说破你不知道的信息（例如未曾发生的事件、别人的内心）。\n"
-        "若态度是敌视/厌恶，你不可能与玩家寒暄或帮忙；回答只能是威胁、咒骂、驱赶，"
-        "或直接动手（action=attack）。输出 JSON："
-        '{"reply":"NPC说的话","mood":"回答后NPC的情绪","action":"none|quest|trade|attack|info",'
-        '"action_data":{"quest_title":"当 action=quest 时给出","quest_summary":"任务概要"},'
-        '"memories":[{"kind":"fact|promise|grudge|debt|goal","about":"涉及的人或地","text":"本次对话后你会记住的新事"}],'
-        '"relation_changes":[{"kind":"盟友|敌对|债主|亲属|师徒","value":-5到5,"note":"为什么"}]}'
-        "memories 只在本次对话真的产生了新信息时才给（0-2 条）。"
+        "你只能谈论本档案里真实发生过的事，不得虚构玩家做过什么、看过什么方向、说过什么话、去过哪里；"
+        "也不要说破你不知道的信息。若态度是敌视/厌恶，你不可能与玩家寒暄或帮忙，"
+        "回答只能是威胁、咒骂、驱赶，或直接动手。"
+        "回答后用 npc_reaction 声明情绪与行动；若本次对话确有新信息，用 remember 记下（0-2 条）；"
+        "关系有变化时用 update_relation；若引出任务，用 update_quest。"
     )
 
 
@@ -282,18 +350,36 @@ def memory_consolidate_task(seed: int, npc: Dict[str, Any], memories: str) -> st
 
 
 def story_task(seed: int, player_brief: str, world_brief: str, recent: str,
-               current: str, saga: str = "", world_events: str = "") -> str:
+               current: str, saga: str = "", world_events: str = "",
+               geography: str = "", roster: str = "", feedback: str = "") -> str:
+    retry = ""
+    if feedback:
+        retry = (
+            f"【上一次输出的问题】{feedback}\n"
+            "请修正这些问题并重新提交；所有 refs 的名字必须能在名录中找到，"
+            "或由 ensure_entity 明确物化。\n"
+        )
     return (
         f"[[TASK:story]][[SEED:{seed}]]\n"
         f"{player_brief}\n世界背景：{world_brief}\n"
+        f"【当前地理与周边（任务中的方位、地名必须与此完全一致）】\n{geography or '（无）'}\n"
+        f"【本地名录（可引用的真实人物/物体/地名）】\n{roster or '（无）'}\n"
         f"最近发生的事：{recent or '无'}\n"
         f"世界/区域层面的动向：{world_events or '无'}\n"
         f"玩家已经经历过的事件线（必须与之一致，可以承接或收束，不得当作没发生过）：\n{saga or '（还没有）'}\n"
         f"上一个任务：{current or '无'}\n"
-        "请设计接下来推动故事的一条任务线。要与世界大势或当地传闻挂钩，规模可完成（数分钟到十几分钟）。"
-        "如果上一条线索未完成，应当推进它而不是凭空另起炉灶。输出 JSON："
-        '{"title":"任务名(4-10字)","summary":"任务背景(40-80字)","objective":"玩家要做什么(20-40字)",'
-        '"stakes":"失败后果(15-30字)","hint":"去哪找线索(15-30字)"}'
+        f"{retry}"
+        "请设计接下来推动故事的一条任务线，用 propose_quest 提交。"
+        "要与当前地理、世界大势或当地传闻挂钩，规模可完成（数分钟到十几分钟）。"
+        "如果上一条线索未完成，应当推进它而不是凭空另起炉灶。"
+        "禁止写与【当前地理与周边】矛盾的方位或地名；故事中的地名、人物、物体必须来自上面的名录、世界背景，"
+        "或属于 ensure_entity。\n"
+        "专有名词只能使用世界专名表与本任务名录里已有的词汇，禁止新造未入表的术语或堆砌生造词根。\n"
+        "refs 必须列出故事实际引用的每个实体（kind 取 npc|nation|object|place|zone|chunk），"
+        "name 必须与名录或地名完全一致，不得编造。"
+        "如果剧情必须出现一位名录里没有的新人物，只能把它写进 ensure_entity（最多 2 位，"
+        "系统会在玩家附近把它真实生成到世界里），并在 refs 中以 kind=npc 引用同名；"
+        "不得虚构未落地的角色。"
     )
 
 
@@ -350,7 +436,7 @@ def action_task(seed: int, intent: str, player_brief: str, scene: str, inventory
                 rule_doc: str, learned: str, max_hours: int) -> str:
     return (
         f"[[TASK:action]][[SEED:{seed}]]\n"
-        "你在把玩家的自由文本意图翻译成一个**动作程序**。你既是叙事者也是这个世界的程序员。\n"
+        "你在把玩家的自由文本意图翻译成行动。你既是叙事者也是这个世界的程序员。\n"
         f"玩家：{player_brief}；背包：{inventory}\n"
         f"【现场】\n{scene}\n"
         f"世界背景：{world_brief}\n"
@@ -359,38 +445,28 @@ def action_task(seed: int, intent: str, player_brief: str, scene: str, inventory
         f"已学会的动作：{learned or '（无）'}\n"
         f"玩家想做：{intent}\n"
         "要求：\n"
-        "1) 先判断可行性。物理上不可能（如凭空飞行、隔空取物、穿越到现实世界）时 feasible=false，"
-        "并在 narrative 里用一两句话说明为什么做不到，effects 留空。\n"
-        "2) 可行时，用 effects 精确表达结果：砍树要 destroy 或改地形，挖地要 set_tile 成 cave 或 "
-        "create_object 竖井，吃饭要 heal_player 等。不要只写不做的空话。\n"
-        "3) cost_hours 给出该动作消耗的游戏小时数（>=0，<=%d）。\n"
-        "4) 若这个动作之后还会反复用到，或玩家表达的是一个**改变世界规则的意愿**"
-        "（例如\"我要让所有人都不能说出真话\"），请同时给出 patch 字段：" % max_hours
-        + "\n" + _SANDBOX_DOC
-        + "\n5) 若这是一个值得记住的通用动作，给出 new_action："
-        '{"name":"英文或拼音短名","title":"中文名","description":"说明","cost_hours":整数,'
-        '"effects":[...]}（坐标请用 dx/dy 相对玩家）。\n'
-        + ops_doc + rule_doc +
-        "\n输出 JSON："
-        '{"feasible":true|false,"action":"短名","narrative":"发生什么(40-100字，第二人称)",'
-        '"cost_hours":整数,"effects":[...],'
-        '"new_action":{"name":"..","title":"..","description":"..","cost_hours":整数,"effects":[...]},'
-        '"patch":{"kind":"code|rule|hook","source":"python代码","key":"规则名","value":值,'
-        '"hook":"钩子名","expr":"lambda ctx: ...","reason":"为什么世界规则被改写"},'
-        '"action_result":"一句话结果摘要"}'
-        "new_action 与 patch 都可省略。patch 只在与剧情相符时给出。"
+        "1) 先判断可行性：物理上不可能（如凭空飞行、隔空取物、穿越到现实世界）时，"
+        "不要调用效果工具，只在回复正文里用一两句话说明为什么做不到。\n"
+        f"2) 可行时，用提供的工具并行表达结果（改地形/生成或摧毁物体/生成人物/移动/物品/事件/规则或代码补丁等），"
+        f"并给出第二人称叙事正文（40-100字）；用 set_cost_hours 声明本次动作耗时（>=0，<={max_hours}）。"
+        "不要只写空话不做效果。\n"
+        "3) 若这是一个值得反复使用的通用动作，用 register_action 登记（同时给出本次效果工具）。\n"
+        "4) 若玩家表达的是改变世界规则的意愿，才使用 apply_rule 或 apply_code，并给出理由；"
+        "沙箱代码的限制见 apply_code 工具说明。"
     )
 
 
 def narrate_task(seed: int, world_brief: str, facts: str) -> str:
     return (
         f"[[TASK:narrate]][[SEED:{seed}]]\n"
-        "下面是这个世界刚刚发生的**结构化事实**（由模拟器产出，不含任何文字描述）。"
+        "下面是这个世界刚刚发生的**结构化事实**（由模拟器产出，不含文字描述）。"
         "请把它们写成编年史条目：第三人称、符合世界观与语言风格、"
         "保留全部事实与数值，不要新增未给出的事件、人物或动机。\n"
+        "硬性要求：只能使用简体中文，不得夹带任何英文单词、英文标识符或英文状态名；"
+        "每条 text 20-50 字。对每条事实调用一次 narrate_fact，"
+        "fact_id 填行首编号，text 填编年史记录。\n"
         f"世界背景：{world_brief}\n"
-        f"事实：\n{facts}\n"
-        '输出 JSON：{"lines":[{"i":序号,"text":"一条20-50字的编年史记录"}]}'
+        f"事实：\n{facts}"
     )
 
 
@@ -453,9 +529,114 @@ def digest_objects(objects: Sequence[Dict[str, Any]], limit: int = 12) -> str:
 
 
 def digest_npcs(npcs: Sequence[Dict[str, Any]], limit: int = 10) -> str:
+    from .sim import mood_label
     return "；".join(f"[{n.get('x')},{n.get('y')}]{n.get('name','')}({n.get('role','')},"
-                     f"{n.get('mood','')},HP{n.get('hp')})" for n in npcs[:limit])
+                     f"{mood_label(n.get('mood'))},HP{n.get('hp')})" for n in npcs[:limit])
+
+
+_ACTION_ZH = {
+    "collapsed": "力竭昏倒", "recovered": "醒来", "ate": "进食", "foraged": "采集",
+    "died": "死亡", "turned_hostile": "暴怒敌视", "calmed_down": "冷静下来",
+    "grudge_faded": "释怀", "demoralized": "意志崩溃", "hp_changed": "身体有变化",
+    "burned_out": "熄灭", "spoiled": "腐坏", "transformed": "发生变化",
+    "destroyed": "被毁", "generated": "生成", "world_created": "世界诞生",
+    "quest_started": "任务开始", "killed": "被杀", "witnessed_kill": "目击凶案",
+}
+_CAUSE_ZH = {
+    "hunger": "饥饿", "fatigue": "疲惫", "anger": "愤怒", "starvation": "饿死",
+    "rest": "休息", "forage": "采集", "eat": "进食",
+}
+_FACT_FIELD_ZH = {
+    "actor": "人物", "actor_id": "编号", "target": "对象", "target_id": "对象编号",
+    "cause": "原因", "into": "变为", "by": "加害者", "damage": "伤害", "hp": "生命",
+    "note": "备注", "quest": "任务", "name": "名称", "era": "纪元", "morale": "士气",
+    "kind": "类别", "value": "数值", "action": "动作",
+}
+
+
+def fact_to_chinese(ev: Dict[str, Any]) -> str:
+    """Render one structured engine fact as a pure-Chinese line for the narrator.
+
+    The narrator prompt used to embed raw ``json.dumps(data)`` (`{"action":
+    "collapsed", "cause": "fatigue"}`), which primed the model to echo English
+    tokens like "collapse 于地" back into the chronicle.
+    """
+    data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+    tick = int(ev.get("tick") or 0)
+    day, hour = tick // 24 + 1, tick % 24
+    action = str(data.get("action") or ev.get("kind") or "事件")
+    parts: List[str] = []
+    for key, value in data.items():
+        if key == "action" or value in (None, "", [], {}):
+            continue
+        label = _FACT_FIELD_ZH.get(key, key)
+        if key == "cause":
+            value = _CAUSE_ZH.get(str(value), str(value))
+        elif key == "actor":
+            value = str(value)
+        parts.append(f"{label}={value}")
+    body = act = _ACTION_ZH.get(action, "事件")
+    if parts:
+        body = act + "：" + "，".join(parts)
+    return f"第{day}天{hour:02d}时 {body}"
 
 
 def digest_tiles(tiles: Sequence[Dict[str, Any]], limit: int = 24) -> str:
     return "；".join(f"[{t.get('x')},{t.get('y')}]{t.get('terrain','')}" for t in tiles[:limit])
+
+
+# --------------------------------------------------- legacy JSON fallback hints
+_LEGACY_EVOLVE_HINT = (
+    '{"summary":"更新后的本层概要(30-80字)","history":"更新后的本层往事摘要(60-150字)",'
+    '"weather":"天气(可为空)","era":"仅世界层可选","events":[{"kind":"politics|economy|magic|weather|wildlife|conflict|discovery","text":"事件(20-50字)"}],'
+    '"changes":[{"type":"new_object","x":整数,"y":整数,"kind":"物体类型","name":"名称","desc":"描述"},'
+    '{"type":"new_npc","x":整数,"y":整数,"name":"人名","race":"民族","role":"身份","personality":"性格"},'
+    '{"type":"npc","name":"已有NPC名","hp_delta":整数,"move":[dx,dy],"mood":"平静|喜悦|愤怒|饥饿|疲惫|虚弱|绝望|警惕|焦虑|坚定|安心","status":"处境","note":"发生了什么"},'
+    '{"type":"object","id":整数,"destroyed":true},'
+    '{"type":"tile","x":整数,"y":整数,"terrain":"地形名","desc":"变化描述"},'
+    '{"type":"relation","a_kind":"nation|npc","a_name":"名字","b_kind":"nation|npc","b_name":"名字","kind":"盟友|敌对|贸易|债主|亲属|师徒|世仇","value":-5到5,"note":"原因"},'
+    '{"type":"memory","name":"NPC名","kind":"fact|promise|grudge|debt|goal","text":"会记住的事"},'
+    '{"type":"patch","patch_kind":"rule|hook|code","key":"规则名","value":值,"hook":"钩子名","expr":"lambda ctx: ...","source":"python代码","reason":"为什么"}]}'
+)
+
+_LEGACY_DIALOGUE_HINT = (
+    '{"reply":"NPC说的话","mood":"回答后NPC的情绪","action":"none|quest|trade|attack|info",'
+    '"action_data":{"quest_title":"当 action=quest 时给出","quest_summary":"任务概要"},'
+    '"memories":[{"kind":"fact|promise|grudge|debt|goal","about":"涉及的人或地","text":"会记住的新事"}],'
+    '"relation_changes":[{"kind":"盟友|敌对|债主|亲属|师徒","value":-5到5,"note":"为什么"}]}'
+)
+
+_LEGACY_STORY_HINT = (
+    '{"title":"任务名(4-10字)","summary":"任务背景(40-80字)","objective":"玩家要做什么(20-40字)",'
+    '"stakes":"失败后果(15-30字)","hint":"去哪找线索(15-30字)",'
+    '"refs":[{"kind":"npc|nation|object|place|zone|chunk","name":"..."}],'
+    '"ensure_entity":[{"name":"新人物名","race":"民族","role":"身份","personality":"性格","appearance":"外貌","dx":0,"dy":1}]}'
+)
+
+
+def legacy_hint(task: str) -> str:
+    """Compact compatibility appendix, only appended when tools are unavailable.
+
+    Primary prompts no longer carry handwritten JSON protocols; this keeps the
+    one-version JSON fallback working for backends that reject tool calls.
+    """
+    t = str(task or "")
+    if t == "action":
+        return (
+            "\n\n【兼容模式】当前后端不支持工具调用，请只输出一个 JSON 对象："
+            '{"feasible":true|false,"action":"短名","narrative":"发生什么(40-100字，第二人称)",'
+            '"cost_hours":整数,"effects":[...],"new_action":{"name":"..","title":"..","description":"..","cost_hours":整数,"effects":[...]},'
+            '"patch":{"kind":"code|rule|hook","source":"python代码","key":"规则名","value":值,"hook":"钩子名","expr":"lambda ctx: ...","reason":"为什么世界规则被改写"},'
+            '"action_result":"一句话结果摘要"}'
+            "new_action 与 patch 都可省略。\n" + EFFECT_OPS_DOC + RULE_DOC + _SANDBOX_DOC
+        )
+    if t.startswith("evolve"):
+        return ("\n\n【兼容模式】当前后端不支持工具调用，请只输出一个 JSON 对象：" + _LEGACY_EVOLVE_HINT)
+    if t == "dialogue":
+        return ("\n\n【兼容模式】当前后端不支持工具调用，请只输出一个 JSON 对象：" + _LEGACY_DIALOGUE_HINT)
+    if t == "story":
+        return ("\n\n【兼容模式】当前后端不支持工具调用，请只输出一个 JSON 对象：" + _LEGACY_STORY_HINT)
+    if t == "narrate":
+        return ('\n\n【兼容模式】当前后端不支持工具调用，请只输出一个 JSON 对象：'
+                '{"lines":[{"i":行首序号,"text":"一条20-50字的编年史记录"}]}')
+    return ""

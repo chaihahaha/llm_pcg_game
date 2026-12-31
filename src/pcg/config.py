@@ -24,6 +24,7 @@ DEFAULTS: Dict[str, Any] = {
     },
     "world": {
         "seed": 20260923,
+        "genre": "frontier",
         "region_size": 512,
         "zone_size": 128,
         "chunk_size": 16,
@@ -37,7 +38,7 @@ DEFAULTS: Dict[str, Any] = {
     "evolution": {
         "enabled": True,
         "tick_hours": 1,
-        "schedule": {"chunk": 6, "zone": 24, "region": 72, "world": 240},
+        "schedule": {"chunk": 6, "zone": 48, "region": 168, "world": 720},
         "max_llm_calls_per_wait": 4,
         "max_chunk_scopes_per_advance": 2,
         "catchup_steps": 3,

@@ -8,13 +8,50 @@ without another round-trip.
 """
 from __future__ import annotations
 
+import math
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import prompts
 from .config import cfg_get
 from .effects import EffectContext, apply_program
+from .llm import ToolsUnsupported, parse_json_loose
 from .rng import hash_int
 from .terrain import default_desc, symbol_of
+from .toolbox import ensure_toolbox, llm_supports_tools, tools_for_task
+
+# Punctuation / whitespace are ignored when matching a learned action, so
+# ``do 向下挖掘`` / ``do 向下挖掘！`` / ``do  "dig" `` all hit the same entry.
+_NORM_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_POSITION_OPS = {"set_tile", "create_object", "create_npc", "move_player", "event"}
+
+# Code-side time table (raw hours before action_cost_multiplier).  Model
+# supplied ``cost_hours`` may only clamp this downward, never inflate it.
+OP_COST_HOURS = {
+    "set_tile": 2,
+    "create_object": 1,
+    "destroy_object": 1,
+    "create_npc": 1,
+    "rule": 2,
+    "hook": 2,
+    "code": 3,
+}
+
+
+def _norm_action_text(text: Any) -> str:
+    return _NORM_RE.sub("", str(text or "").lower())
+
+
+def _model_hours(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0:
+        return None
+    return int(round(num))
 
 
 class ActionResolver:
@@ -26,6 +63,33 @@ class ActionResolver:
         self.rules = rules
         self.narrator = narrator
         self.logger = logger
+        self.toolbox = None
+
+    def _toolbox(self):
+        return ensure_toolbox(self, store=self.store, wm=self.wm, rules=self.rules,
+                              actions=self, evolution=None, narrator=self.narrator)
+
+    @staticmethod
+    def _from_json_content(content: str) -> Optional[dict]:
+        text = str(content or "").strip()
+        if not text or not text.startswith("{"):
+            return None
+        try:
+            parsed = parse_json_loose(text)
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in ("feasible", "effects", "narrative", "patch")):
+            return parsed
+        return None
+
+    @staticmethod
+    def _normalize_action(data: Any) -> Dict[str, Any]:
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("feasible", False)
+        data.setdefault("narrative", "你尝试了一下，但没有成功。")
+        return data
 
     # ------------------------------------------------------------------ view
     def scene(self, player) -> str:
@@ -94,12 +158,32 @@ class ActionResolver:
             int(cfg_get(self.cfg, "actions.max_hours", 24)),
         )
         msgs = prompts.build(self.wm.world_bible(), msg)
-        data = self.llm.json(msgs, task="action", max_tokens=1100, temperature=0.6, default={})
-        if not isinstance(data, dict):
-            data = {}
-        data.setdefault("feasible", False)
-        data.setdefault("narrative", "你尝试了一下，但没有成功。")
-        return data
+        if llm_supports_tools(self.llm):
+            tb = self._toolbox()
+            tools = tools_for_task("action")
+            try:
+                resp = self.llm.chat_tools(msgs, tools, task="action",
+                                           max_tokens=1100, temperature=0.6)
+                if not resp.get("tool_calls"):
+                    parsed = self._from_json_content(resp.get("content"))
+                    if parsed is not None:
+                        return self._normalize_action(parsed)
+                    return self._normalize_action(tb.action_to_program(resp, player)[0])
+                program, errors = tb.action_to_program(resp, player)
+                if errors:
+                    fb = tb.feedback_messages(msgs, resp, errors)
+                    resp2 = self.llm.chat_tools(fb, tools, task="action",
+                                                max_tokens=1100, temperature=0.6)
+                    if resp2.get("tool_calls") or str(resp2.get("content") or "").strip():
+                        program = tb.action_to_program(resp2, player)[0]
+                return self._normalize_action(program)
+            except ToolsUnsupported:
+                pass
+        fb_msgs = prompts.build(self.wm.world_bible(),
+                                msg + prompts.legacy_hint("action"))
+        data = self.llm.json(fb_msgs, task="action", max_tokens=1100, temperature=0.6,
+                             default={})
+        return self._normalize_action(data)
 
     def apply(self, player, program: Dict[str, Any]) -> List[str]:
         ctx = EffectContext(self.store, self.wm.world_id, self.wm, self.rules, player,
@@ -107,44 +191,138 @@ class ActionResolver:
                             narrator=self.narrator, actions=self, logger=self.logger)
         return apply_program(ctx, program)
 
+    # ------------------------------------------------------------ action costs
+    def _estimate_effect_hours(self, effects: Any) -> int:
+        total = 0
+        if isinstance(effects, list):
+            for eff in effects:
+                if isinstance(eff, dict):
+                    total += int(OP_COST_HOURS.get(str(eff.get("op") or "").strip(), 0))
+        return total
+
+    def estimate_hours(self, program: Dict[str, Any]) -> int:
+        """Raw hours implied by the effect table (+ patch kind)."""
+        if not isinstance(program, dict):
+            return 0
+        total = self._estimate_effect_hours(program.get("effects"))
+        patches = program.get("patches")
+        if isinstance(patches, list):
+            for patch in patches:
+                if isinstance(patch, dict) and patch:
+                    kind = str(patch.get("kind") or "").strip()
+                    if kind in ("rule", "hook", "code"):
+                        total += int(OP_COST_HOURS.get(kind, 0))
+        else:
+            patch = program.get("patch")
+            if isinstance(patch, dict) and patch:
+                kind = str(patch.get("kind") or "").strip()
+                if kind in ("rule", "hook", "code"):
+                    total += int(OP_COST_HOURS.get(kind, 0))
+        return total
+
     def program_cost(self, program: Dict[str, Any]) -> int:
-        try:
-            hours = int(program.get("cost_hours", 0) or 0)
-        except (TypeError, ValueError):
-            hours = 0
+        """Code-computed 'do' duration.
+
+        The model's ``cost_hours`` is only trusted as a downward clamp: an
+        action that rewrites terrain cannot become instant because the model
+        wrote 0.5, while a model that asks for 9 hours on a cheap op is capped
+        by the op table.
+        """
+        if not isinstance(program, dict):
+            return 0
+        base = max(0, int(self.estimate_hours(program)))
+        model_raw = _model_hours(program.get("cost_hours"))
+        if model_raw is not None:
+            base = min(base, model_raw)
         cap = int(cfg_get(self.cfg, "actions.max_hours", 24))
-        hours = max(0, min(cap, hours))
-        return int(round(hours * float(self.rules.get("action_cost_multiplier", 1.0))))
+        hours = max(0, min(cap, base))
+        try:
+            mult = float(self.rules.get("action_cost_multiplier", 1.0))
+        except (TypeError, ValueError):
+            mult = 1.0
+        return int(round(hours * mult))
 
     # ----------------------------------------------------------- learned actions
-    def learn(self, spec: Dict[str, Any], tick: int = 0) -> Tuple[bool, str]:
+    def _normalize_effects(self, effects: Any, player: Any) -> List[dict]:
+        """Store action positions relative to the player (dx/dy only).
+
+        Absolute x/y baked into a learned action would replay at the old spot
+        forever.  Convert them once, at learn time; replay resolves dx/dy
+        against wherever the player stands now, with the usual reach check.
+        """
+        px = py = None
+        if player is not None:
+            if isinstance(player, dict):
+                try:
+                    px, py = int(player.get("x", 0)), int(player.get("y", 0))
+                except (TypeError, ValueError):
+                    px = py = None
+            else:
+                try:
+                    px, py = int(player.x), int(player.y)
+                except (AttributeError, TypeError, ValueError):
+                    px = py = None
+        if px is None:
+            row = self.store.get_player(self.wm.world_id)
+            if row:
+                px, py = int(row.get("x", 0)), int(row.get("y", 0))
+        out: List[dict] = []
+        if not isinstance(effects, list):
+            return out
+        for raw in effects:
+            if not isinstance(raw, dict):
+                continue
+            eff = dict(raw)
+            if str(eff.get("op") or "").strip() in _POSITION_OPS:
+                if eff.get("x") is not None or eff.get("y") is not None:
+                    if px is not None:
+                        try:
+                            x = int(eff.get("x", px))
+                            y = int(eff.get("y", py))
+                            eff["dx"] = x - px
+                            eff["dy"] = y - py
+                        except (TypeError, ValueError):
+                            pass
+                    eff.pop("x", None)
+                    eff.pop("y", None)
+            out.append(eff)
+        return out
+
+    def learn(self, spec: Dict[str, Any], tick: int = 0, player: Any = None) -> Tuple[bool, str]:
         name = str(spec.get("name") or spec.get("action") or "").strip()[:24]
         if not name:
             return False, ""
         title = str(spec.get("title") or name)[:40]
         description = str(spec.get("description") or spec.get("narrative") or "")[:200]
+        effects = self._normalize_effects(spec.get("effects"), player)
+        if not effects:
+            return False, ""
+        code_hours = self._estimate_effect_hours(effects)
+        model_raw = _model_hours(spec.get("cost_hours"))
+        if model_raw is not None:
+            code_hours = min(code_hours, model_raw)
         payload = {
-            "effects": spec.get("effects") or [],
-            "cost_hours": spec.get("cost_hours", 0),
+            "effects": effects,
+            "cost_hours": max(0, int(code_hours)),
             "narrative": str(spec.get("narrative") or "")[:200],
         }
-        if not payload["effects"]:
-            return False, ""
         self.store.upsert_action(self.wm.world_id, name, title, description, payload, tick=tick)
         self.store.commit()
         return True, title or name
 
     def try_learned(self, text: str, player) -> Optional[Tuple[dict, dict]]:
-        """Match the player's phrasing against stored actions.
+        """Replay a stored action only for an exact ``do <name|title>`` match.
 
-        Returns ``(program, action_row)`` so the caller can replay it instantly.
+        Substring matching used to fire on ordinary sentences ("我随手 dig 了
+        一下…"); now punctuation/whitespace are normalised and the whole phrase
+        must equal the action's name or title.
         """
-        needle = text.strip().lower()
+        needle = _norm_action_text(text)
         if not needle:
             return None
         for action in self.store.list_actions(self.wm.world_id):
-            keys = [action["name"].lower(), action["title"].lower()]
-            if any(k and (needle == k or needle.startswith(k) or k in needle) for k in keys):
+            keys = [_norm_action_text(action["name"]), _norm_action_text(action["title"])]
+            if any(k and needle == k for k in keys):
                 spec = action.get("spec") or {}
                 program = {
                     "feasible": True,
