@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 from .config import cfg_get
 from .genres import get_genre
 from .rng import hash_int, pick
-from .tokens import estimate_messages, estimate_tokens
+from .tokens import estimate_messages, estimate_tokens, sanitize_text
 
 try:  # optional, only for nicer logs
     from . import __version__  # noqa: F401
@@ -66,11 +66,28 @@ class ChatResponse:
                 "finish_reason": self.finish_reason}
 
 
+
+def _clean_json_obj(value: Any) -> Any:
+    """Recursively make strings UTF-8-safe (strip lone surrogates/junk)."""
+    if isinstance(value, str):
+        return sanitize_text(value)
+    if isinstance(value, list):
+        return [_clean_json_obj(v) for v in value]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            key = sanitize_text(k) if isinstance(k, str) else k
+            out[key] = _clean_json_obj(v)
+        return out
+    return value
+
+
 def _parse_tool_calls(raw_calls: Any) -> List[dict]:
     """Normalize OpenAI ``tool_calls`` entries into plain dicts."""
     out: List[dict] = []
     if not isinstance(raw_calls, list):
         return out
+    raw_calls = _clean_json_obj(raw_calls)
     for i, tc in enumerate(raw_calls):
         if not isinstance(tc, dict):
             continue
@@ -186,6 +203,7 @@ class _HTTPBackend:
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
+        payload = _clean_json_obj(payload)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
@@ -208,9 +226,9 @@ class _HTTPBackend:
         legacy = msg.get("function_call")
         if not tool_calls and isinstance(legacy, dict):
             tool_calls = _parse_tool_calls([{"id": "call_1", "function": legacy}])
-        content = msg.get("content") or ""
+        content = sanitize_text(str(msg.get("content") or ""))
         if not content.strip() and not tool_calls and msg.get("reasoning_content"):
-            content = msg["reasoning_content"]
+            content = sanitize_text(str(msg["reasoning_content"]))
         finish = str(choice.get("finish_reason") or "")
         if tool_calls and not finish:
             finish = "tool_calls"
@@ -846,8 +864,11 @@ class MockBackend:
                     data = json.loads(raw)
                 except ValueError:
                     continue
-                body = " ".join(f"{k}={v}" for k, v in data.items() if k != "action")
-                text = f"[{data.get('action')}] {body}".strip()[:120]
+                # The mock must not spray English field/action names into the
+                # narrator path: real prompts use pure-Chinese fact lines, and
+                # the English leak guard would rightly reject this every time.
+                from .prompts import fact_to_chinese
+                text = fact_to_chinese({"tick": 0, "data": data})[:120]
             else:
                 # F-15: facts now arrive as pure-Chinese lines, not raw JSON
                 text = f"编年史载：{raw}"[:120]
@@ -898,7 +919,7 @@ class LLMClient:
                 self.stats["cache_hits"] += 1
                 if self.logger:
                     self.logger.info("llm✓ %s (cache hit)", task)
-                return hit
+                return sanitize_text(hit)
 
         if self.logger:
             self.logger.info("llm→ %s (≈%d tok in, max %d out)", task,
@@ -917,6 +938,7 @@ class LLMClient:
             text2 = resp2.content
             if parse_json_loose(text2) is not None:
                 text, max_tokens = text2, bigger
+        text = sanitize_text(str(text or ""))
         self.stats["calls"] += 1
         self.stats["prompt_tokens"] += estimate_messages(messages)
         self.stats["completion_tokens"] += estimate_tokens(text)
@@ -951,6 +973,7 @@ class LLMClient:
                 try:
                     data = json.loads(hit)
                     if isinstance(data, dict) and isinstance(data.get("tool_calls"), list):
+                        data = _clean_json_obj(data)
                         self.stats["cache_hits"] += 1
                         self.stats["tool_calls"] += len(data.get("tool_calls") or [])
                         if self.logger:
@@ -971,13 +994,38 @@ class LLMClient:
                 self.logger.warning("llm: backend does not support tools; falling back to JSON")
             raise
         finish = resp.finish_reason
-        if (finish == "length" and max_tokens < 4000
-                and not resp.tool_calls and not resp.content.strip()):
-            bigger = min(4000, max(1200, max_tokens * 3))
-            resp = self._invoke(messages, bigger, temperature, json_mode,
-                                tools=tools, tool_choice=tool_choice)
+        def _tool_calls_truncated(r: ChatResponse) -> bool:
+            if not r.tool_calls:
+                return True
+            for c in r.tool_calls:
+                args = c.get("arguments") if isinstance(c, dict) else None
+                if isinstance(args, dict) and "_raw" in args:
+                    return True
+            return False
+
+        if finish == "length" and max_tokens < 4000 and _tool_calls_truncated(resp):
+            bigger = min(4000, max(1536, max_tokens * 2))
+            if self.logger:
+                self.logger.warning(
+                    "llm: %s truncated tool response at %d tokens, retrying with %d",
+                    task, max_tokens, bigger)
+            resp2 = self._invoke(messages, bigger, temperature, json_mode,
+                                 tools=tools, tool_choice=tool_choice)
+            def _has_valid_tools(r: ChatResponse) -> bool:
+                return bool(r.tool_calls) and not _tool_calls_truncated(r)
+            if _has_valid_tools(resp2):
+                resp = resp2
+            elif not _has_valid_tools(resp):
+                # neither side produced a complete tool call: keep the longer
+                # prose (the bigger budget often finishes the analysis)
+                if (resp2.content.strip() and
+                        len(resp2.content.strip()) >= len(resp.content.strip())):
+                    resp = resp2
+                elif (resp2.tool_calls and not resp.tool_calls
+                      and not resp.content.strip()):
+                    resp = resp2
             finish = resp.finish_reason
-        result = resp.as_dict()
+        result = _clean_json_obj(resp.as_dict())
         self.stats["calls"] += 1
         self.stats["tool_calls"] += len(result["tool_calls"])
         self.stats["prompt_tokens"] += estimate_messages(messages)
@@ -1023,6 +1071,7 @@ class LLMClient:
     def _key(self, messages, task, max_tokens, temperature, json_mode=False, tools=None,
              tool_choice=None) -> str:
         h = hashlib.sha256()
+        messages = _clean_json_obj(messages)
         h.update(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode("utf-8"))
         # backend identity is part of the key: a Mock response must never be
         # replayed as if it came from the real model (or vice versa).

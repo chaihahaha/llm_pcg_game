@@ -12,6 +12,7 @@ recorded in ``ToolBox.audit`` for tests and harness observability.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import prompts
@@ -21,6 +22,24 @@ from .rules import DEFAULTS, HOOKS, resolve_rule_key
 from .sandbox import validate_code
 from .sim import MOOD_LABELS
 from .terrain import KIND_ALIASES, TERRAIN
+from .tokens import english_words
+
+
+def _iter_tool_calls(response: Any) -> List[dict]:
+    """Return only well-formed tool-call dicts from an arbitrary response."""
+    if not isinstance(response, dict):
+        return []
+    raw = response.get("tool_calls")
+    if not isinstance(raw, list):
+        return []
+    return [c for c in raw if isinstance(c, dict)]
+
+
+def _response_content(response: Any) -> str:
+    if not isinstance(response, dict):
+        return ""
+    return str(response.get("content") or "").strip()
+
 
 TERRAIN_ENUM = sorted(TERRAIN.keys())
 KIND_ENUM = sorted(set(KIND_ALIASES.keys()) | {"object"})
@@ -32,6 +51,150 @@ MISC_OPS = ["event", "grant", "set_weather", "damage_player", "heal_player",
             "damage_npc", "heal_npc", "memory", "relation"]
 REACTION_ACTIONS = ["none", "trade", "attack", "info", "quest"]
 RELATION_KINDS = ["盟友", "敌对", "债主", "亲属", "师徒", "相识", "中立", "世仇", "贸易"]
+
+# Natural-language fields of action tools; technical fields (terrain, kind, op,
+# rule key, sandbox source, register_action.name) may stay ASCII.
+_ACTION_TEXT_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "set_tile": ("name", "desc", "detail"),
+    "create_object": ("name", "desc"),
+    "destroy_object": ("desc",),
+    "create_npc": ("name", "race", "role", "personality", "appearance"),
+    "set_npc": ("name", "mood", "status", "note"),
+    "world_misc": ("text", "item", "name", "about", "note", "reason"),
+    "apply_rule": ("reason",),
+    "apply_code": ("reason",),
+    "register_action": ("title", "description"),
+}
+
+
+def _first_english_leak(fields: Tuple[str, ...], args: Dict[str, Any]) -> Tuple[str, str]:
+    for field in fields:
+        val = args.get(field)
+        if not isinstance(val, str):
+            continue
+        hits = english_words(val)
+        if hits:
+            return field, hits[0]
+    return "", ""
+
+
+def _english_error(tool: str, field: str, word: str) -> str:
+    return (f"{tool}.{field} 夹带英文「{word}」；所有自然语言字段"
+            "只能使用简体中文，请改写后重新调用")
+
+
+def _changes_english_leak(raw: Any) -> Tuple[str, str]:
+    if not isinstance(raw, list):
+        return "", ""
+    for i, ch in enumerate(raw):
+        if not isinstance(ch, dict):
+            continue
+        field, word = _first_english_leak(
+            ("name", "desc", "race", "role", "personality", "detail",
+             "status", "note", "text", "about", "reason"), ch)
+        if field:
+            return f"changes[{i}].{field}", word
+        sub = ch.get("set")
+        if isinstance(sub, dict):
+            field, word = _first_english_leak(
+                ("gov", "tech", "magic", "summary"), sub)
+            if field:
+                return f"changes[{i}].set.{field}", word
+    return "", ""
+
+
+def _normalize_evolve_args(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Recover shorthand bare-array arguments emitted by local models.
+
+    Some llama.cpp chat templates emit tool arguments as the array value
+    itself (for example ``report_evolution`` with a bare list of events, or
+    ``apply_changes`` with a bare list of changes).  ``llm._parse_tool_calls``
+    keeps the non-object payload under ``{"value": ...}``; map it onto the
+    field declared by the schema so valid reports/events are not rejected as
+    empty and the two-phase follow-up can still ask for concrete changes.
+    """
+    if not isinstance(args, dict) or set(args.keys()) != {"value"}:
+        return args
+    val = args.get("value")
+    if name == "apply_changes" and isinstance(val, list):
+        return {"changes": val}
+    if name != "report_evolution":
+        return args
+    if isinstance(val, str) and val.strip():
+        return {"events": [{"kind": "event", "text": val.strip()}]}
+    if not isinstance(val, list) or not val:
+        return args
+    if all(isinstance(x, dict) and str(x.get("type") or "").strip() for x in val):
+        return {"changes": val}
+    events: List[dict] = []
+    for item in val:
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if not text:
+                text = str(item.get("summary") or item.get("note")
+                           or item.get("desc") or "").strip()
+            if not text:
+                continue
+            kind = str(item.get("kind") or "event").strip()
+            if kind not in EVENT_KINDS:
+                kind = "event"
+            events.append({"kind": kind, "text": text})
+        elif str(item).strip():
+            events.append({"kind": "event", "text": str(item).strip()})
+    return {"events": events} if events else args
+
+
+def _evolve_english_leak(name: str, args: Dict[str, Any]) -> Tuple[str, str]:
+    if name == "report_evolution":
+        field, word = _first_english_leak(("summary", "history", "weather", "era"), args)
+        if field:
+            return field, word
+        events = args.get("events")
+        if isinstance(events, list):
+            for i, ev in enumerate(events):
+                if not isinstance(ev, dict):
+                    continue
+                field, word = _first_english_leak(("text",), ev)
+                if field:
+                    return f"events[{i}].{field}", word
+        field, word = _changes_english_leak(args.get("changes"))
+        if field:
+            return field, word
+    elif name == "glossary_add":
+        field, word = _first_english_leak(("term", "meaning"), args)
+        if field:
+            return field, word
+    elif name == "apply_changes":
+        return _changes_english_leak(args.get("changes"))
+    return "", ""
+
+
+def _dialogue_english_leak(name: str, args: Dict[str, Any]) -> Tuple[str, str]:
+    fields = {
+        "remember": ("text", "about"),
+        "update_relation": ("note",),
+        "update_quest": ("title", "summary"),
+    }.get(name)
+    if fields:
+        return _first_english_leak(fields, args)
+    return "", ""
+
+
+def _story_english_leak(args: Dict[str, Any]) -> Tuple[str, str]:
+    field, word = _first_english_leak(
+        ("title", "summary", "objective", "stakes", "hint"), args)
+    if field:
+        return field, word
+    entities = args.get("ensure_entity")
+    if isinstance(entities, list):
+        for i, ent in enumerate(entities):
+            if not isinstance(ent, dict):
+                continue
+            field, word = _first_english_leak(
+                ("name", "race", "role", "personality", "appearance"), ent)
+            if field:
+                return f"ensure_entity[{i}].{field}", word
+    return "", ""
 
 
 def _fn(name: str, description: str, properties: Dict[str, Any],
@@ -184,33 +347,40 @@ _CHANGE_PROPS: Dict[str, Any] = {
         "new_object", "new_npc", "npc", "object", "tile", "relation",
         "memory", "patch", "nation"],
         "description": "改动类型。各类型必填：new_object/new_npc 需 x,y；npc 需既有NPC的 name；"
-                       "object 需 id；tile 需 x,y；relation 需 a_kind,a_name,b_kind,b_name；"
+                       "object 需 id 与 desc（或 destroyed=true）；tile 需 x,y；"
+                       "relation 需 a_kind,a_name,b_kind,b_name,kind,整数 value；"
                        "memory 需既有NPC的 name,text；patch 需 patch_kind；nation 需 name,set"},
     "x": {"type": "integer", "description": "世界坐标 x（new_object/new_npc/tile）"},
     "y": {"type": "integer", "description": "世界坐标 y（new_object/new_npc/tile）"},
-    "kind": {"type": "string", "description": "物体类型（new_object）、关系/记忆类别"},
+    "kind": {"type": "string",
+             "description": "new_object 的物体类型；relation 的关系类别"
+                            "（盟友/敌对/贸易/债主/亲属/师徒/世仇等）；memory 的记忆类别"},
     "name": {"type": "string",
              "description": "new_object/new_npc 新名字；npc/memory 必须填既有 NPC 的名字；nation 国名"},
-    "desc": {"type": "string", "description": "物体/格子的新描述"},
+    "desc": {"type": "string",
+             "description": "object/tile 更新后的完整现状（保留旧貌线索）；object 不能只写 note"},
     "race": {"type": "string"}, "role": {"type": "string"},
     "personality": {"type": "string"},
-    "id": {"type": "integer", "description": "既有物体的 #id（object 改动）"},
-    "destroyed": {"type": "boolean", "description": "object 是否被毁"},
+    "id": {"type": "integer", "description": "既有物体的 #id（object 改动必填整数）"},
+    "destroyed": {"type": "boolean", "description": "object 是否被彻底摧毁"},
     "terrain": {"type": "string", "enum": TERRAIN_ENUM},
     "detail": {"type": "string", "description": "tile 的细节描述"},
-    "hp_delta": {"type": "integer"},
+    "hp_delta": {"type": "integer", "description": "npc 生命变化，正负均可"},
     "move": {"type": "array", "items": {"type": "integer"},
-             "description": "[dx,dy] 每步最多 2 格"},
+             "description": "npc 位移 [dx,dy]，每步最多 2 格"},
     "mood": {"type": "string", "enum": MOOD_ENUM},
-    "status": {"type": "string"},
-    "note": {"type": "string"},
+    "status": {"type": "string", "description": "npc 更新后的当前处境（≤24字）"},
+    "note": {"type": "string",
+             "description": "npc/relation/memory 的原因或补充说明；object 最新现状请写在 desc"},
     "a_kind": {"type": "string", "enum": ["nation", "npc"]},
-    "a_name": {"type": "string"},
+    "a_name": {"type": "string", "description": "关系的一方名字（必须已存在）"},
     "b_kind": {"type": "string", "enum": ["nation", "npc"]},
-    "b_name": {"type": "string"},
-    "value": {"type": "string"},
-    "text": {"type": "string", "description": "事件文本或记忆内容"},
-    "about": {"type": "string"},
+    "b_name": {"type": "string", "description": "关系的另一方名字（必须已存在）"},
+    "value": {"type": "integer",
+              "description": "relation 填 -5 到 5 的整数（绝不能填整句说明）；"
+                             "patch(rule) 填规则值（整数）"},
+    "text": {"type": "string", "description": "记忆内容"},
+    "about": {"type": "string", "description": "记忆涉及的人或地（必须已存在）"},
     "patch_kind": {"type": "string", "enum": ["rule", "hook", "code"]},
     "key": {"type": "string", "enum": RULE_ENUM},
     "hook": {"type": "string", "enum": list(HOOKS)},
@@ -226,7 +396,9 @@ _CHANGE_PROPS: Dict[str, Any] = {
     },
 }
 
-_reg("report_evolution", "上报本层演化后的概要、历史、天气与事件（不含具体改动）。",
+_reg("report_evolution",
+     "上报本层演化后的概要、历史、天气与事件，并在 changes 数组里直接附带本步的全部实体状态改动"
+     "（没有实体改动时 changes 填空数组）。不要只报名不报改动。",
      {"summary": {"type": "string"},
       "history": {"type": "string"},
       "weather": {"type": "string"},
@@ -240,7 +412,12 @@ _reg("report_evolution", "上报本层演化后的概要、历史、天气与事
                   "text": {"type": "string"},
               },
               "required": ["text"],
-          }}},
+          }},
+      "changes": {
+          "type": "array",
+          "items": {"type": "object", "properties": _CHANGE_PROPS,
+                    "required": ["type"]},
+          "description": "本步所有具体实体状态改动，格式同 apply_changes.changes；无改动填 []"}},
      ["summary"])
 
 _reg("glossary_add", "向世界专名表新增 1 个剧情必需的核心概念（每个世界最多新增 1 次，总数不超过 6）。"
@@ -250,9 +427,9 @@ _reg("glossary_add", "向世界专名表新增 1 个剧情必需的核心概念�
      ["term", "meaning"])
 
 _reg("apply_changes", "把演化改动应用到世界（坐标是世界坐标，越界会被拒绝）。"
-     "每条改动按 type 填对应字段：npc 用 name（既有 NPC 名，不是 id），object 用 id，"
-     "memory 用 name+text，tile 用 x+y，relation 用 a_kind/a_name/b_kind/b_name。"
-     "没有具体改动时也要单独调用 report_evolution 上报 summary/history/weather/events。",
+     "每条改动按 type 填对应字段：npc 用 name（既有 NPC 名，不是 id），object 用 id+desc"
+     "（或 destroyed=true），memory 用 name+text，tile 用 x+y，relation 用 "
+     "a_kind/a_name/b_kind/b_name/kind/整数 value。",
      {"changes": {
          "type": "array",
          "items": {"type": "object", "properties": _CHANGE_PROPS,
@@ -358,13 +535,17 @@ def coerce_rule_value(key: str, raw: Any) -> Any:
         return raw
     if isinstance(default, int):
         try:
-            return int(float(text))
-        except (TypeError, ValueError):
+            num = float(text)
+            if not math.isfinite(num):
+                return raw
+            return int(num)
+        except (TypeError, ValueError, OverflowError):
             return raw
     if isinstance(default, float):
         try:
-            return float(text)
-        except (TypeError, ValueError):
+            num = float(text)
+            return num if math.isfinite(num) else raw
+        except (TypeError, ValueError, OverflowError):
             return raw
     return raw
 
@@ -409,8 +590,8 @@ class ToolBox:
         tool, invalid rule/code, bad register) are reported per call so the
         caller can feed them back with ``role:"tool"`` once.
         """
-        calls = response.get("tool_calls") or []
-        content = str(response.get("content") or "").strip()
+        calls = _iter_tool_calls(response)
+        content = _response_content(response)
         effects: List[dict] = []
         patches: List[dict] = []
         errors: Dict[str, str] = {}
@@ -422,6 +603,15 @@ class ToolBox:
             cid = str(call.get("id") or "")
             name = str(call.get("name") or "")
             args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+            fields = _ACTION_TEXT_FIELDS.get(name)
+            if fields:
+                field, word = _first_english_leak(fields, args)
+                if field:
+                    msg = (f"{name}.{field} 夹带英文「{word}」；所有自然语言字段"
+                           "只能使用简体中文，请改写后重新调用")
+                    errors[cid] = msg
+                    self._record("action", name, cid, "rejected", msg, args)
+                    continue
             if name in ("set_tile", "create_object", "destroy_object", "create_npc",
                         "move_player", "set_npc"):
                 eff = dict(args)
@@ -473,8 +663,10 @@ class ToolBox:
             elif name == "set_cost_hours":
                 try:
                     raw_cost = float(args.get("cost_hours"))
+                    if not math.isfinite(raw_cost):
+                        raise ValueError("non-finite")
                     cost_hours = max(0.0, min(24.0, raw_cost))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     msg = "set_cost_hours.cost_hours 需要数字"
                     errors[cid] = msg
                     self._record("action", name, cid, "rejected", msg, args)
@@ -513,6 +705,18 @@ class ToolBox:
                 self._record("action", "register_action", register_id, "ok",
                              f"{register_spec['name']} ({len(effects)} effects)")
 
+        narr_hits = english_words(content)
+        if narr_hits:
+            msg = (f"动作叙事正文夹带英文「{narr_hits[0]}」；叙事正文只能使用简体中文，"
+                   "请改写后重新回答")
+            if calls:
+                first_id = str(calls[0].get("id") or "")
+                prev = errors.get(first_id)
+                errors[first_id] = (prev + "；" + msg) if prev else msg
+            else:
+                errors["__narrative__"] = msg
+            self._record("action", "narrative", "__narrative__", "rejected", msg, {})
+
         feasible = bool(calls)
         narrative = content or ("你照做了。" if feasible else "你尝试了一下，但没有成功。")
         program: Dict[str, Any] = {
@@ -532,23 +736,161 @@ class ToolBox:
         return program, errors
 
     # ----------------------------------------------------- evolution convert
-    def evolve_to_data(self, response: dict) -> Tuple[dict, Dict[str, str]]:
-        calls = response.get("tool_calls") or []
+    def evolve_to_data(self, response: dict,
+                       require_report: bool = True) -> Tuple[dict, Dict[str, str]]:
+        """Normalise and validate tool calls for evolution.
+
+        ``report_evolution`` may carry ``changes`` directly: that single-call
+        form is what local models actually manage to emit.  Separate
+        ``apply_changes`` calls (mock fixtures, two-phase follow-up) are merged
+        into the same list.  Invalid individual changes are rejected with a
+        human-readable message so the feedback round can repair them instead
+        of silently dropping them in the engine.
+        """
+        calls = _iter_tool_calls(response)
         data: Dict[str, Any] = {}
         changes: List[dict] = []
         errors: Dict[str, str] = {}
+        allowed_types = {"new_object", "new_npc", "npc", "object", "tile",
+                         "relation", "memory", "patch", "nation"}
+
+        def _take_changes(raw: Any, label: str) -> Tuple[List[dict], List[str]]:
+            if not isinstance(raw, list):
+                return [], [f"{label} 必须是数组"]
+            accepted: List[dict] = []
+            problems: List[str] = []
+            for idx, item in enumerate(raw):
+                pos = f"第{idx + 1}条"
+                if not isinstance(item, dict):
+                    problems.append(f"{pos}改动不是对象")
+                    continue
+                ch = dict(item)
+                ctype = str(ch.get("type") or "").strip()
+                if not ctype:
+                    problems.append(f"{pos}改动缺少 type")
+                    continue
+                if ctype not in allowed_types:
+                    problems.append(f"{pos}改动类型 {ctype} 不受支持")
+                    continue
+                if ctype == "npc":
+                    if not ch.get("name") and ch.get("id") is not None:
+                        try:
+                            row = self.store.get_npc(int(ch["id"]))
+                        except (TypeError, ValueError, OverflowError):
+                            row = None
+                        if row:
+                            ch["name"] = row.get("name")
+                elif ctype == "object":
+                    # local models often put the new state in ``note``; accept
+                    # it as the description rather than losing the change
+                    if not ch.get("desc"):
+                        for alt in ("detail", "note"):
+                            val = str(ch.get(alt) or "").strip()
+                            if val:
+                                ch["desc"] = val
+                                break
+                    if ch.get("id") is None:
+                        problems.append(f"{pos} object 改动缺少 id（既有物体编号）")
+                        continue
+                    if not (ch.get("desc") or ch.get("destroyed")
+                            or ch.get("hp") is not None):
+                        problems.append(
+                            f"{pos} object #{ch.get('id')} 没有有效字段："
+                            "请填写 desc（更新后的现状）或 destroyed=true，不能只写 note/reason")
+                        continue
+                elif ctype == "relation":
+                    for key in ("a_kind", "b_kind"):
+                        ch[key] = str(ch.get(key) or "").strip().lower()
+                    for key in ("a_name", "b_name"):
+                        ch[key] = str(ch.get(key) or "").strip()
+                    if (ch["a_kind"] not in ("nation", "npc")
+                            or ch["b_kind"] not in ("nation", "npc")):
+                        problems.append(f"{pos} relation 的 a_kind/b_kind 必须是 npc 或 nation")
+                        continue
+                    if not ch["a_name"] or not ch["b_name"]:
+                        problems.append(f"{pos} relation 需要 a_name 与 b_name")
+                        continue
+                    if not str(ch.get("kind") or "").strip():
+                        problems.append(
+                            f"{pos} relation 缺少 kind（盟友/敌对/贸易/债主/亲属/师徒/世仇）")
+                        continue
+                    try:
+                        if isinstance(ch.get("value"), bool):
+                            raise ValueError
+                        val = int(ch.get("value"))
+                    except (TypeError, ValueError, OverflowError):
+                        problems.append(
+                            f"{pos} relation.value 必须是 -5 到 5 的整数，不能填整句说明")
+                        continue
+                    ch["value"] = max(-5, min(5, val))
+                elif ctype == "memory":
+                    if not ch.get("name") and ch.get("npc"):
+                        ch["name"] = ch["npc"]
+                    if not str(ch.get("name") or "").strip() or not str(ch.get("text") or "").strip():
+                        problems.append(f"{pos} memory 需要既有NPC的 name 与 text")
+                        continue
+                elif ctype == "tile":
+                    if ch.get("x") is None or ch.get("y") is None:
+                        problems.append(f"{pos} tile 改动需要 x 与 y（世界坐标）")
+                        continue
+                elif ctype == "patch":
+                    target = str(ch.get("patch_kind") or ch.get("target_kind") or "rule")
+                    if target == "rule":
+                        ch["value"] = coerce_rule_value(str(ch.get("key") or ""),
+                                                        ch.get("value"))
+                accepted.append(ch)
+            return accepted, problems
+
         for call in calls:
             cid = str(call.get("id") or "")
             name = str(call.get("name") or "")
-            args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+            raw_args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+            args = _normalize_evolve_args(name, raw_args)
+            if name in ("report_evolution", "glossary_add", "apply_changes"):
+                leak_field, leak_word = _evolve_english_leak(name, args)
+                if leak_field:
+                    msg = _english_error(name, leak_field, leak_word)
+                    errors[cid] = msg
+                    self._record("evolve", name, cid, "rejected", msg, args)
+                    continue
             if name == "report_evolution":
+                if "_raw" in args:
+                    msg = "report_evolution 的参数 JSON 被截断，请精简文本后重新调用"
+                    errors[cid] = msg
+                    self._record("evolve", name, cid, "rejected", msg, args)
+                    continue
+                has_content = any(
+                    args.get(k) not in (None, "", [], {})
+                    for k in ("summary", "history", "weather", "era", "events"))
+                if not has_content and not isinstance(args.get("changes"), list):
+                    msg = "report_evolution 至少需要 summary 或 events，请填写后重新调用"
+                    errors[cid] = msg
+                    self._record("evolve", name, cid, "rejected", msg, args)
+                    continue
                 for key in ("summary", "history", "weather", "era"):
                     if args.get(key) is not None:
                         data[key] = str(args.get(key) or "")
                 events = args.get("events")
                 if isinstance(events, list):
                     data["events"] = [ev for ev in events if isinstance(ev, dict)]
-                self._record("evolve", name, cid, "ok", "reported", args)
+                nested_ok: List[dict] = []
+                nested_problems: List[str] = []
+                if args.get("changes") is not None:
+                    if isinstance(args.get("changes"), list):
+                        nested_ok, nested_problems = _take_changes(
+                            args.get("changes"), "report_evolution.changes ")
+                        changes.extend(nested_ok)
+                    else:
+                        nested_problems = ["report_evolution.changes 必须是数组"]
+                if nested_problems:
+                    msg = "；".join(nested_problems)
+                    errors[cid] = msg
+                    self._record("evolve", name, cid, "rejected", msg, args)
+                else:
+                    detail = "reported"
+                    if nested_ok:
+                        detail += f", {len(nested_ok)} changes queued"
+                    self._record("evolve", name, cid, "ok", detail, args)
             elif name == "glossary_add":
                 term = str(args.get("term") or args.get("name") or "").strip().strip("「」『』\"'")[:16]
                 meaning = str(args.get("meaning") or args.get("desc") or
@@ -593,45 +935,21 @@ class ToolBox:
                     errors[cid] = msg
                     self._record("evolve", name, cid, "rejected", msg, args)
                     continue
-                accepted = 0
-                skipped = 0
-                for ch in raw:
-                    if not isinstance(ch, dict):
-                        skipped += 1
-                        continue
-                    ch = dict(ch)
-                    ctype = str(ch.get("type") or "").strip()
-                    if not ctype:
-                        skipped += 1
-                        continue
-                    if ctype == "npc" and not ch.get("name") and ch.get("id") is not None:
-                        try:
-                            row = self.store.get_npc(int(ch["id"]))
-                        except (TypeError, ValueError):
-                            row = None
-                        if row:
-                            ch["name"] = row.get("name")
-                    if ctype == "object" and not ch.get("desc") and ch.get("detail"):
-                        ch["desc"] = ch["detail"]
-                    if ctype == "memory" and not ch.get("name") and ch.get("npc"):
-                        ch["name"] = ch["npc"]
-                    if ctype == "patch":
-                        target = str(ch.get("patch_kind") or ch.get("target_kind") or "rule")
-                        if target == "rule":
-                            ch["value"] = coerce_rule_value(str(ch.get("key") or ""),
-                                                            ch.get("value"))
-                    changes.append(ch)
-                    accepted += 1
-                if skipped:
-                    errors[cid] = f"有 {skipped} 条改动缺少 type，已跳过"
-                self._record("evolve", name, cid, "ok" if not skipped else "rejected",
-                             f"{accepted} changes queued" + (f", {skipped} skipped" if skipped else ""),
-                             args)
+                accepted, problems = _take_changes(raw, "apply_changes.changes ")
+                changes.extend(accepted)
+                if problems:
+                    msg = "；".join(problems) + f"（已接受 {len(accepted)} 条，修正被拒条目后重新调用）"
+                    errors[cid] = msg
+                    self._record("evolve", name, cid, "rejected", msg, args)
+                else:
+                    self._record("evolve", name, cid, "ok",
+                                 f"{len(accepted)} changes queued", args)
             else:
                 msg = f"未知工具 {name}"
                 errors[cid] = msg
                 self._record("evolve", name, cid, "rejected", msg, args)
-        if calls and not any(str(c.get("name") or "") == "report_evolution" for c in calls):
+        if (require_report and calls
+                and not any(str(c.get("name") or "") == "report_evolution" for c in calls)):
             errors["__missing_report__"] = (
                 "缺少 report_evolution 调用：请同时调用 report_evolution 上报更新后的 "
                 "summary/history/weather/events")
@@ -641,8 +959,8 @@ class ToolBox:
 
     # ------------------------------------------------------ dialogue convert
     def dialogue_to_data(self, response: dict) -> Tuple[dict, Dict[str, str]]:
-        calls = response.get("tool_calls") or []
-        content = str(response.get("content") or "").strip()
+        calls = _iter_tool_calls(response)
+        content = _response_content(response)
         data: Dict[str, Any] = {
             "reply": content or "……",
             "mood": "",
@@ -656,6 +974,13 @@ class ToolBox:
             cid = str(call.get("id") or "")
             name = str(call.get("name") or "")
             args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+            if name in ("remember", "update_relation", "update_quest"):
+                leak_field, leak_word = _dialogue_english_leak(name, args)
+                if leak_field:
+                    msg = _english_error(name, leak_field, leak_word)
+                    errors[cid] = msg
+                    self._record("dialogue", name, cid, "rejected", msg, args)
+                    continue
             if name == "npc_reaction":
                 action = str(args.get("action") or "none")
                 if action not in REACTION_ACTIONS:
@@ -683,7 +1008,7 @@ class ToolBox:
             elif name == "update_relation":
                 try:
                     val = int(args.get("value") or 0)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     val = 0
                 data["relation_changes"].append({
                     "kind": str(args.get("kind") or "中立"),
@@ -709,6 +1034,17 @@ class ToolBox:
                 msg = f"未知工具 {name}"
                 errors[cid] = msg
                 self._record("dialogue", name, cid, "rejected", msg, args)
+        reply_hits = english_words(content)
+        if reply_hits:
+            msg = (f"回复正文夹带英文「{reply_hits[0]}」；NPC 台词只能使用简体中文，"
+                   "请改写后重新回答")
+            if calls:
+                first_id = str(calls[0].get("id") or "")
+                prev = errors.get(first_id)
+                errors[first_id] = (prev + "；" + msg) if prev else msg
+            else:
+                errors["__reply__"] = msg
+            self._record("dialogue", "reply", "__reply__", "rejected", msg, {})
         return data, errors
 
     # ------------------------------------------------------- narrate convert
@@ -718,7 +1054,7 @@ class ToolBox:
         lines: List[dict] = []
         errors: Dict[str, str] = {}
         seen = set()
-        for call in response.get("tool_calls") or []:
+        for call in _iter_tool_calls(response):
             cid = str(call.get("id") or "")
             name = str(call.get("name") or "")
             args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
@@ -729,7 +1065,7 @@ class ToolBox:
                 continue
             try:
                 fid = int(args.get("fact_id"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 msg = f"fact_id 无效：{args.get('fact_id')!r}"
                 errors[cid] = msg
                 self._record("narrate", name, cid, "rejected", msg, args)
@@ -745,6 +1081,13 @@ class ToolBox:
                 errors[cid] = msg
                 self._record("narrate", name, cid, "rejected", msg, args)
                 continue
+            hits = english_words(text)
+            if hits:
+                msg = (f"narrate_fact.text 夹带英文「{hits[0]}」；编年史只能使用简体中文，"
+                       "请改写后重新调用")
+                errors[cid] = msg
+                self._record("narrate", name, cid, "rejected", msg, args)
+                continue
             seen.add(fid)
             lines.append({"i": fid, "text": text})
             self._record("narrate", name, cid, "ok", text[:60], args)
@@ -754,7 +1097,7 @@ class ToolBox:
     def story_to_data(self, response: dict) -> Tuple[dict, Dict[str, str]]:
         data: Dict[str, Any] = {}
         errors: Dict[str, str] = {}
-        for call in response.get("tool_calls") or []:
+        for call in _iter_tool_calls(response):
             cid = str(call.get("id") or "")
             name = str(call.get("name") or "")
             args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
@@ -763,11 +1106,26 @@ class ToolBox:
                 errors[cid] = msg
                 self._record("story", name, cid, "rejected", msg, args)
                 continue
-            data = dict(args)
-            data.setdefault("refs", [])
-            data.setdefault("ensure_entity", [])
+            candidate = dict(args)
+            if not str(candidate.get("title") or "").strip():
+                msg = ("propose_quest 缺少非空 title；必须提交一个对象参数，"
+                       "包含 title/summary/objective/stakes/hint/refs")
+                errors[cid] = msg
+                self._record("story", name, cid, "rejected", msg, args)
+                continue
+            leak_field, leak_word = _story_english_leak(candidate)
+            if leak_field:
+                msg = _english_error(name, leak_field, leak_word)
+                errors[cid] = msg
+                self._record("story", name, cid, "rejected", msg, args)
+                continue
+            if not isinstance(candidate.get("refs"), list):
+                candidate["refs"] = []
+            if not isinstance(candidate.get("ensure_entity"), list):
+                candidate["ensure_entity"] = []
+            data = candidate
             self._record("story", name, cid, "ok",
-                         f"{str(data.get('title') or '')[:30]} refs={len(data.get('refs') or [])}",
+                         f"{str(data.get('title') or '')[:30]} refs={len(data['refs'])}",
                          args)
         return data, errors
 
@@ -776,13 +1134,13 @@ class ToolBox:
     def feedback_messages(messages: List[dict], response: dict,
                           errors: Dict[str, str]) -> List[dict]:
         """Build an assistant(tool_calls) + role:tool error round for one retry."""
-        calls = response.get("tool_calls") or []
+        calls = _iter_tool_calls(response)
         if not calls or not errors:
             return list(messages)
         out = list(messages)
         out.append({
             "role": "assistant",
-            "content": str(response.get("content") or ""),
+            "content": _response_content(response),
             "tool_calls": [{
                 "id": str(c.get("id") or f"call_{i + 1}"),
                 "type": "function",
@@ -791,10 +1149,12 @@ class ToolBox:
             } for i, c in enumerate(calls)],
         })
         ids = set()
-        for call in calls:
-            cid = str(call.get("id") or "")
+        for i, call in enumerate(calls):
+            raw_id = str(call.get("id") or "")
+            cid = raw_id or f"call_{i + 1}"
+            ids.add(raw_id)
             ids.add(cid)
-            msg = errors.get(cid)
+            msg = errors.get(raw_id) or errors.get(cid)
             out.append({"role": "tool", "tool_call_id": cid,
                         "content": ("被拒绝：" + msg) if msg else "已接受"})
         extra = [msg for key, msg in errors.items() if key not in ids and msg]
@@ -803,6 +1163,41 @@ class ToolBox:
         if extra:
             tail += " 另外：" + "；".join(extra)
         out.append({"role": "user", "content": tail})
+        return out
+
+    def continuation_messages(self, messages: List[dict], response: dict,
+                              tool_results: Optional[Dict[str, str]] = None,
+                              prompt: str = "") -> List[dict]:
+        """Append an accepted assistant tool round plus an optional next ask.
+
+        Used by the two-phase evolution fallback: the model reports first, then
+        sees its own accepted tool result and is asked to inspect events and
+        submit concrete state changes via ``apply_changes``.
+        """
+        calls = _iter_tool_calls(response)
+        if not calls:
+            return list(messages)
+        out = list(messages)
+        pairs: List[Tuple[str, str]] = []
+        wire: List[dict] = []
+        for i, call in enumerate(calls):
+            cid = str(call.get("id") or f"call_{i + 1}")
+            name = str(call.get("name") or "")
+            pairs.append((cid, name))
+            wire.append({
+                "id": cid,
+                "type": "function",
+                "function": {"name": name,
+                             "arguments": json_dumps(call.get("arguments") or {})},
+            })
+        out.append({"role": "assistant", "content": _response_content(response),
+                    "tool_calls": wire})
+        results = tool_results or {}
+        for cid, name in pairs:
+            content = results.get(cid) or f"已接受：{name} 已记录"
+            out.append({"role": "tool", "tool_call_id": cid, "content": content})
+        if prompt:
+            out.append({"role": "user", "content": prompt})
         return out
 
 

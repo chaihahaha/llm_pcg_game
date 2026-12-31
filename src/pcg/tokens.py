@@ -13,15 +13,53 @@ context window instead of blowing past it.
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from typing import Any, Iterable, List
 
 _CJK = re.compile(r"[\u2e80-\u9fff\u3000-\u303f\uff00-\uffef]")
 _ASCII = re.compile(r"[A-Za-z0-9]")
 _MARKER_TOKENS = 3  # chat template overhead per message
 _SURROGATES = re.compile("[\ud800-\udfff]")
+# surrogateescape round-trips raw bytes as U+DC80..U+DCFF; any *other* lone
+# surrogate (e.g. U+D800 from JSON/terminal) cannot be encoded that way
+_NON_ESCAPE_SURROGATES = re.compile("[\ud800-\udc7f\udd00-\udfff]")
 # replacement char, zero-width and control junk that has no place in a command
 _JUNK = re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f"
                    "\u200b-\u200f\u2028\u2029\ufeff\ufffd]")
+_LATIN_WORD = re.compile(r"[A-Za-z]{3,}")
+# terms the UI/archive legitimately contains; anything else in Latin script is
+# treated as an English leak when the game speaks Chinese.
+LATIN_ALLOW = frozenset({"npc", "llm", "hp", "lod", "id", "xp", "mp", "ui", "pcg", "api"})
+
+
+def english_words(text: Any) -> List[str]:
+    """Return Latin-script words (3+ letters) that leaked into Chinese prose."""
+    hits: List[str] = []
+    for word in _LATIN_WORD.findall(str(text or "")):
+        if word.lower() not in LATIN_ALLOW:
+            hits.append(word)
+    return hits
+
+
+def strip_english(text: Any) -> str:
+    """Drop leaked English words from Chinese prose while keeping allowlisted terms.
+
+    Used as a last-resort storage boundary when a model retry still leaves an
+    English token inside otherwise good Chinese text.
+    """
+    raw = str(text or "")
+    if not raw:
+        return ""
+    def _keep(word: Any) -> str:
+        token = word.group(0)
+        return token if token.lower() in LATIN_ALLOW else ""
+    cleaned = _LATIN_WORD.sub(_keep, raw)
+    if cleaned == raw:
+        return raw
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([，。；：！？、）】》])", r"\1", cleaned)
+    cleaned = re.sub(r"([（【《])[ \t]+", r"\1", cleaned)
+    cleaned = re.sub(r"([，。；：！？、])(?:[ \t]*\1)+", r"\1", cleaned)
+    return cleaned.strip()
 
 
 def sanitize_text(text: str) -> str:
@@ -38,6 +76,7 @@ def sanitize_text(text: str) -> str:
     if not text:
         return text
     if _SURROGATES.search(text):
+        text = _NON_ESCAPE_SURROGATES.sub("\ufffd", text)
         text = text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
     # Drop the junk entirely.  Leaving a U+FFFD in place would be worse than
     # dropping it: a stray byte before "talk" used to turn the command into

@@ -13,9 +13,11 @@ from typing import Any, Dict, List, Optional
 from . import prompts
 from .config import cfg_get
 from .db import Store
+from .genres import clean_world_text, normalize_glossary
 from .llm import LLMClient, ToolsUnsupported, parse_json_loose
 from .rng import hash_int
 from .terrain import is_solid
+from .tokens import strip_english
 from .toolbox import ensure_toolbox, llm_supports_tools, tools_for_task
 from .world import LOD_CHUNK, LOD_REGION, LOD_ZONE, WorldManager
 
@@ -133,7 +135,17 @@ class Narrator:
         reg = self._node_text(LOD_REGION, player.x, player.y)
         if reg:
             lines.append("区域：" + reg)
+        places = self._world_places()
+        if places:
+            lines.append("世界专名（可作 place 引用）：" + "、".join(sorted(places)[:8]))
         return "\n".join(lines)
+
+    def _world_places(self) -> set:
+        """World-level proper nouns that may legitimately be cited as places."""
+        wid = self.world_id
+        world = self.store.get_world(wid) or {}
+        glossary = normalize_glossary((world.get("data") or {}).get("glossary"))
+        return {term for term in glossary if len(term) >= 2}
 
     def _story_known(self) -> Dict[str, set]:
         wid = self.world_id
@@ -142,7 +154,9 @@ class Narrator:
         objects = {o["name"] for o in self.store.list_objects(wid, alive_only=False, limit=5000)}
         nodes = {r["name"] for r in self.store.conn.execute(
             "SELECT name FROM nodes WHERE world_id=? AND name<>''", (wid,)).fetchall()}
-        return {"npc": npcs, "nation": nations, "object": objects, "node": nodes}
+        places = self._world_places()
+        return {"npc": npcs, "nation": nations, "object": objects, "node": nodes,
+                "place": places}
 
     def _validate_story_refs(self, data: dict) -> tuple:
         """Return ``(valid_refs, ensure_entries, problems)``."""
@@ -165,23 +179,24 @@ class Narrator:
         for ent in raw_ensure[:4]:
             if not isinstance(ent, dict):
                 continue
-            name = str(ent.get("name") or "").strip()[:20]
+            name = clean_world_text(ent.get("name") or "")[:20]
             if not name or name in known["npc"] or name in ensure_names:
                 continue
             ensure_names.add(name)
             ensure_entries.append({
                 "name": name,
-                "race": str(ent.get("race") or "")[:16],
-                "role": str(ent.get("role") or "")[:20],
-                "personality": str(ent.get("personality") or "")[:60],
-                "appearance": str(ent.get("appearance") or "")[:80],
+                "race": clean_world_text(ent.get("race") or "")[:16],
+                "role": clean_world_text(ent.get("role") or "")[:20],
+                "personality": clean_world_text(ent.get("personality") or "")[:60],
+                "appearance": clean_world_text(ent.get("appearance") or "")[:80],
                 "dx": ent.get("dx"),
                 "dy": ent.get("dy"),
             })
         allowed_kinds = {"npc", "nation", "object", "place", "zone", "chunk"}
         valid_refs: List[dict] = []
         seen_refs: set = set()
-        any_known = known["npc"] | known["nation"] | known["object"] | known["node"]
+        any_known = (known["npc"] | known["nation"] | known["object"]
+                     | known["node"] | known["place"])
         for ref in raw_refs:
             if isinstance(ref, str):
                 kind, name = "", ref.strip()
@@ -198,7 +213,9 @@ class Narrator:
                 ok = name in known["nation"]
             elif kind == "object":
                 ok = name in known["object"]
-            elif kind in ("place", "zone", "chunk"):
+            elif kind == "place":
+                ok = name in known["node"] or name in known["place"]
+            elif kind in ("zone", "chunk"):
                 ok = name in known["node"]
             else:
                 ok = name in any_known or name in ensure_names
@@ -232,7 +249,7 @@ class Narrator:
             ordered = list(candidates)
             try:
                 req_dx, req_dy = int(ent.get("dx") or 0), int(ent.get("dy") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 req_dx, req_dy = 0, 0
             if 0 < max(abs(req_dx), abs(req_dy)) <= 3:
                 ordered.insert(0, (req_dx, req_dy))
@@ -246,7 +263,7 @@ class Narrator:
                     continue
                 if any(o.get("solid") for o in self.store.objects_at(self.world_id, x, y)):
                     continue
-                tick = int(self.store.get_meta("tick", 0) or 0)
+                tick = int(self.store.get_world_tick(self.world_id) or 0)
                 self.store.add_npc(
                     self.world_id, x, y, name, race=ent.get("race", ""),
                     role=ent.get("role", ""), personality=ent.get("personality", ""),
@@ -271,7 +288,7 @@ class Narrator:
         world_events = prompts.digest_events(
             self.store.recent_events(self.world_id, lods=[0, 1], limit=self.max_event_digest),
             self.max_event_digest)
-        seed = hash_int("story", self.world_id, player.x, player.y, self.store.get_meta("tick", 0),
+        seed = hash_int("story", self.world_id, player.x, player.y, self.store.get_world_tick(self.world_id),
                         mod=2 ** 31)
         geography = self.story_geography(player)
         roster = self.story_roster(player)
@@ -294,8 +311,12 @@ class Narrator:
                     if errors:
                         fb = tb.feedback_messages(msgs, resp, errors)
                         resp2 = self.llm.chat_tools(fb, tools, task="story")
-                        if resp2.get("tool_calls") or str(resp2.get("content") or "").strip():
+                        if resp2.get("tool_calls"):
                             data = tb.story_to_data(resp2)[0]
+                        elif str(resp2.get("content") or "").strip():
+                            parsed2 = self._json_dict(resp2.get("content"))
+                            data = (parsed2 if parsed2 is not None
+                                    else tb.story_to_data(resp2)[0])
                     return data
                 except ToolsUnsupported:
                     pass
@@ -306,6 +327,8 @@ class Narrator:
         data = _ask()
         if not isinstance(data, dict):
             data = {}
+        for field in ("title", "summary", "objective", "stakes", "hint"):
+            data[field] = clean_world_text(data.get(field) or "")
         title = str(data.get("title") or "").strip()
         if not title:
             return None
@@ -314,9 +337,14 @@ class Narrator:
             feedback = "；".join(problems[:8])
             data2 = _ask(feedback)
             if isinstance(data2, dict) and str(data2.get("title") or "").strip():
+                for field in ("title", "summary", "objective", "stakes", "hint"):
+                    data2[field] = clean_world_text(data2.get(field) or "")
                 data = data2
                 title = str(data.get("title") or "").strip()
+            if title:
                 valid_refs, ensure_entries, problems = self._validate_story_refs(data)
+            else:
+                return None
         created: List[str] = []
         if problems:
             # Still invalid after one retry: never land invented names.  Keep
@@ -352,10 +380,10 @@ class Narrator:
         if created:
             data_obj["entities"] = created
         self.store.set_story(
-            self.world_id, int(self.store.get_meta("tick", 0) or 0), title,
+            self.world_id, int(self.store.get_world_tick(self.world_id) or 0), title,
             str(data.get("summary") or ""), "active", data_obj,
         )
-        self.store.add_event(self.world_id, int(self.store.get_meta("tick", 0) or 0), 3, None,
+        self.store.add_event(self.world_id, int(self.store.get_world_tick(self.world_id) or 0), 3, None,
                              player.x, player.y, "story", "",
                              {"action": "quest_started", "quest": title}, source="engine")
         self.store.commit()
@@ -374,8 +402,9 @@ class Narrator:
             return ""
         lines = []
         for m in mem:
+            text = prompts.engine_memory_to_chinese(str(m.get("text") or ""))
             about = f"（关于{m['about']}）" if m.get("about") else ""
-            lines.append(f"- [{m['kind']}]{about} {m['text']}")
+            lines.append(f"- [{m['kind']}]{about} {text}")
         return "\n".join(lines)
 
     # Traits are produced by the model itself; the engine only maps them to
@@ -423,7 +452,9 @@ class Narrator:
             bits.append(f"与你的关系：{r['kind']}({r['value']})")
         grudges = [m for m in self.store.npc_memories(npc["id"], limit=8, kinds=["grudge"])]
         if grudges:
-            bits.append("你记得他做过：" + "；".join(m["text"][:40] for m in grudges[:2]))
+            bits.append("你记得他做过：" + "；".join(
+                prompts.engine_memory_to_chinese(str(m["text"] or ""))[:40]
+                for m in grudges[:2]))
         hp, hp_max = int(npc["hp"]), int(npc["hp_max"]) or 1
         if hp < hp_max:
             bits.append(f"你身上有伤（HP {hp}/{hp_max}，伤口还在疼）")
@@ -459,7 +490,7 @@ class Narrator:
             for r in hist_rows)
         quest = self.current_quest()
         place = self.place_name(npc["x"], npc["y"])
-        seed = hash_int("dlg", npc["id"], self.store.get_meta("tick", 0), mod=2 ** 31)
+        seed = hash_int("dlg", npc["id"], self.store.get_world_tick(self.world_id), mod=2 ** 31)
         text = prompts.dialogue_task(
             seed, npc, self.wm.world_bible(), place, self.local_rumors(npc["x"], npc["y"]),
             history, line, (f"{quest['title']}：{str(quest.get('data',{}).get('objective',''))}"
@@ -485,14 +516,24 @@ class Narrator:
                     if errors:
                         fb = tb.feedback_messages(msgs, resp, errors)
                         resp2 = self.llm.chat_tools(fb, tools, task="dialogue")
-                        if resp2.get("tool_calls") or str(resp2.get("content") or "").strip():
+                        if resp2.get("tool_calls"):
                             data = tb.dialogue_to_data(resp2)[0]
+                        elif str(resp2.get("content") or "").strip():
+                            parsed2 = self._json_dict(resp2.get("content"))
+                            if parsed2 is not None and (
+                                    "reply" in parsed2 or "action" in parsed2
+                                    or "mood" in parsed2):
+                                data = parsed2
+                            else:
+                                data = tb.dialogue_to_data(resp2)[0]
             except ToolsUnsupported:
                 data = None
         if data is None:
             fb_msgs = prompts.build(self.wm.world_bible(),
                                     text + prompts.legacy_hint("dialogue"))
             data = self.llm.json(fb_msgs, task="dialogue", default={})
+        if not isinstance(data, dict):
+            data = {}
         reply = str(data.get("reply") or "……").strip()
         attacked = str(data.get("action") or "") == "attack"
         if attacked and npc.get("alive", 1):
@@ -507,7 +548,8 @@ class Narrator:
             if isinstance(hooked, str) and hooked:
                 reply = hooked
             reply = self.rules.sanitize_speech(reply)
-        tick = int(self.store.get_meta("tick", 0) or 0)
+        reply = clean_world_text(reply, "……")
+        tick = int(self.store.get_world_tick(self.world_id) or 0)
         self.store.add_dialogue(self.world_id, npc["id"], tick, "player", line)
         self.store.add_dialogue(self.world_id, npc["id"], tick, "npc", reply)
         from .sim import normalize_mood
@@ -516,32 +558,66 @@ class Narrator:
             self.store.update_npc(npc["id"], mood=canon_mood, updated_tick=tick)
 
         # persist what this NPC now knows, and how it feels about the player
-        for mem in (data.get("memories") or [])[:3]:
+        stored_memory = False
+        raw_memories = data.get("memories")
+        if not isinstance(raw_memories, list):
+            raw_memories = []
+        for mem in raw_memories[:3]:
             if isinstance(mem, dict) and mem.get("text"):
+                mem_text = clean_world_text(mem.get("text") or "")[:200]
+                if not mem_text:
+                    continue
                 self.store.add_memory(self.world_id, npc["id"], tick,
                                       str(mem.get("kind", "fact"))[:16],
-                                      str(mem["text"])[:200], about=str(mem.get("about", ""))[:32])
-        for rel in (data.get("relation_changes") or [])[:2]:
-            if isinstance(rel, dict):
-                self.store.upsert_relation(
-                    self.world_id, "npc", npc["name"], "player", player.data["name"],
-                    kind=str(rel.get("kind", "中立"))[:16],
-                    value=int(rel.get("value", 0) or 0),
-                    note=str(rel.get("note", ""))[:160], tick=tick)
+                                      mem_text,
+                                      about=clean_world_text(mem.get("about") or "")[:32])
+                stored_memory = True
+        if not stored_memory:
+            # Never leave a conversation without a trace: models sometimes
+            # answer in prose and skip the ``remember`` tool entirely.  Store
+            # a deterministic first-person Chinese fact so long-term memory
+            # cannot silently stay empty.
+            asked = clean_world_text(str(line or ""))[:40].strip("「」『』\"' ")
+            said = clean_world_text(str(reply or ""))[:60].strip("「」『』\"' ")
+            mem_text = (f"玩家曾问我「{asked or '一些事情'}」，"
+                        f"我答道「{said or '含糊作答'}」。")
+            self.store.add_memory(
+                self.world_id, npc["id"], tick, "fact", mem_text[:200],
+                about=clean_world_text(player.data.get("name") or "")[:32] or "玩家")
+        raw_rels = data.get("relation_changes")
+        if not isinstance(raw_rels, list):
+            raw_rels = []
+        for rel in raw_rels[:2]:
+            if not isinstance(rel, dict):
+                continue
+            try:
+                if isinstance(rel.get("value"), bool):
+                    raise ValueError
+                rel_value = int(rel.get("value", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                rel_value = 0
+            self.store.upsert_relation(
+                self.world_id, "npc", npc["name"], "player", player.data["name"],
+                kind=str(rel.get("kind", "中立"))[:16],
+                value=max(-5, min(5, rel_value)),
+                note=clean_world_text(rel.get("note") or "")[:160], tick=tick)
         self.store.prune_memories(npc["id"], keep=self.memory_keep)
         self.consolidate_memories(npc)
 
         action = str(data.get("action") or "none")
         created_quest = None
         if action == "quest":
-            ad = data.get("action_data") or {}
-            title = str(ad.get("quest_title") or "").strip()
+            ad = data.get("action_data")
+            if not isinstance(ad, dict):
+                ad = {}
+            title = clean_world_text(ad.get("quest_title") or "").strip()
             if title:
                 if quest:
                     self.store.resolve_story(quest["id"], "replaced")
+                summary = clean_world_text(ad.get("quest_summary") or "")
                 self.store.set_story(self.world_id, tick, title,
-                                     str(ad.get("quest_summary") or ""), "active",
-                                     {"source_npc": npc["name"], "objective": str(ad.get("quest_summary") or "")})
+                                     summary, "active",
+                                     {"source_npc": npc["name"], "objective": summary})
                 created_quest = self.store.current_story(self.world_id)
         self.store.prune_dialogue(self.world_id)
         self.store.commit()
@@ -558,16 +634,30 @@ class Narrator:
         if self.store.memory_count(npc["id"]) <= self.memory_keep:
             return False
         mem = self.store.npc_memories(npc["id"], limit=60)
-        text = "\n".join(f"- [{m['kind']}]{'（关于' + m['about'] + '）' if m['about'] else ''} {m['text']}"
-                         for m in mem)
-        seed = hash_int("memory", npc["id"], self.store.get_meta("tick", 0), mod=2 ** 31)
+        text = "\n".join(
+            f"- [{m['kind']}]{'（关于' + m['about'] + '）' if m['about'] else ''} "
+            f"{prompts.engine_memory_to_chinese(str(m['text'] or ''))}"
+            for m in mem)
+        seed = hash_int("memory", npc["id"], self.store.get_world_tick(self.world_id), mod=2 ** 31)
         msgs = prompts.build(self.wm.world_bible(),
                              prompts.memory_consolidate_task(seed, npc, text))
         data = self.llm.json(msgs, task="memory", max_tokens=700, temperature=0.4, default={})
-        merged = [m for m in (data.get("memories") or []) if isinstance(m, dict) and m.get("text")][:10]
+        if not isinstance(data, dict):
+            return False
+        raw_memories = data.get("memories")
+        if not isinstance(raw_memories, list):
+            return False
+        merged = []
+        for m in raw_memories[:10]:
+            if not isinstance(m, dict):
+                continue
+            mem_text = clean_world_text(m.get("text") or "")[:200]
+            if mem_text:
+                merged.append({"text": mem_text,
+                               "about": clean_world_text(m.get("about") or "")[:32]})
         if not merged:
             return False
-        tick = int(self.store.get_meta("tick", 0) or 0)
+        tick = int(self.store.get_world_tick(self.world_id) or 0)
         # keep the newest few verbatim, replace the rest with the consolidation
         recent = self.store.npc_memories(npc["id"], limit=3)
         self.store.conn.execute("DELETE FROM npc_memory WHERE npc_id=?", (npc["id"],))
@@ -638,8 +728,14 @@ class Narrator:
                             resp2 = self.llm.chat_tools(fb, tools, task="narrate",
                                                        max_tokens=900, temperature=0.6)
                             lines2, _ = tb.narrate_to_lines(resp2, list(by_id))
-                            if resp2.get("tool_calls") or lines2:
-                                lines = lines2
+                            # Keep valid lines from the first answer; the retry
+                            # only fills/replaces specific fact ids.  An empty
+                            # or failed retry must not discard good narration.
+                            if lines2:
+                                merged = {int(x["i"]): x for x in lines}
+                                for x in lines2:
+                                    merged[int(x["i"])] = x
+                                lines = list(merged.values())
                         data = {"lines": lines}
                 except ToolsUnsupported:
                     tb = None
@@ -694,9 +790,9 @@ class Narrator:
                     continue
                 try:
                     idx = int(line.get("i"))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
-                text = str(line.get("text", "")).strip()
+                text = strip_english(str(line.get("text", ""))).strip()
                 if not text:
                     continue
                 if used_tools:
@@ -714,8 +810,10 @@ class Narrator:
 
     # ---------------------------------------------------------------- flavour
     def combat_flavor(self, attacker: str, defender: str, result: str, place: str) -> str:
-        seed = hash_int("flavor", attacker, defender, self.store.get_meta("tick", 0), mod=2 ** 31)
+        seed = hash_int("flavor", attacker, defender, self.store.get_world_tick(self.world_id), mod=2 ** 31)
         text = prompts.flavor_task(seed, attacker, defender, result, place)
         msgs = prompts.build(self.wm.world_bible(), text)
         data = self.llm.json(msgs, task="flavor", default={})
-        return str(data.get("text") or "").strip()
+        if not isinstance(data, dict):
+            return ""
+        return clean_world_text(data.get("text") or "").strip()

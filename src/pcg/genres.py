@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 from .rng import hash_int
+from .tokens import english_words, strip_english
 
 MAX_GLOSSARY = 5
 MAX_MEANING_CHARS = 12
@@ -254,6 +255,62 @@ def duplicate_nation_roots(data: Dict[str, Any]) -> List[str]:
     return reasons
 
 
+def clean_world_text(value: Any, fallback: str = "") -> str:
+    """Strip leaked English words from persisted prose, falling back if empty."""
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    if not english_words(raw):
+        return raw
+    cleaned = strip_english(raw)
+    return cleaned if cleaned and not english_words(cleaned) else fallback
+
+
+def world_english_leaks(data: Dict[str, Any]) -> List[str]:
+    """Natural-language fields in a world JSON object that contain English."""
+    reasons: List[str] = []
+
+    def chk(label: str, val: Any) -> None:
+        if not isinstance(val, str):
+            return
+        hits = english_words(val)
+        if hits:
+            reasons.append(
+                f"{label} 夹带英文「{hits[0]}」；所有自然语言文本只能使用简体中文")
+
+    for key in ("name", "era", "premise", "tension", "player_hook", "cosmology",
+                "magic_system", "tech_baseline", "summary"):
+        chk(key, data.get(key))
+    gl = data.get("glossary")
+    if isinstance(gl, dict):
+        for term, meaning in gl.items():
+            chk("glossary.term", term)
+            chk("glossary.meaning", meaning)
+    touch = data.get("touchstones")
+    if isinstance(touch, list):
+        for i, item in enumerate(touch):
+            chk(f"touchstones[{i}]", item)
+    nations = data.get("nations")
+    if isinstance(nations, list):
+        for i, nation in enumerate(nations):
+            if not isinstance(nation, dict):
+                continue
+            for key in ("name", "race", "gov", "tech", "magic", "summary"):
+                chk(f"nations[{i}].{key}", nation.get(key))
+            resources = nation.get("resources")
+            if isinstance(resources, list):
+                for j, res in enumerate(resources):
+                    chk(f"nations[{i}].resources[{j}]", res)
+    rels = data.get("relations")
+    if isinstance(rels, list):
+        for i, rel in enumerate(rels):
+            if not isinstance(rel, dict):
+                continue
+            for key in ("a", "b", "kind", "note"):
+                chk(f"relations[{i}].{key}", rel.get(key))
+    return reasons
+
+
 def validate_world_style(data: Dict[str, Any], preset: Dict[str, Any]) -> List[str]:
     """Return human-readable violations (empty list == acceptable)."""
     if not isinstance(data, dict) or not data:
@@ -286,6 +343,7 @@ def validate_world_style(data: Dict[str, Any], preset: Dict[str, Any]) -> List[s
 
     reasons.extend(banned_root_hits(data, preset))
     reasons.extend(duplicate_nation_roots(data))
+    reasons.extend(world_english_leaks(data))
     return reasons
 
 
@@ -297,12 +355,14 @@ def sanitize_world_style(data: Dict[str, Any], preset: Dict[str, Any]) -> Dict[s
     def has_root(text: str) -> bool:
         return any(r in text for r in roots)
 
-    premise = str(data.get("premise") or "").strip()
+    premise = clean_world_text(data.get("premise"))
     if not premise or len(premise) > MAX_PREMISE_CHARS or has_root(premise):
         premise = str(preset.get("fallback_premise") or "").strip()[:MAX_PREMISE_CHARS]
     glossary: Dict[str, str] = {}
-    for term, meaning in normalize_glossary(data.get("glossary")).items():
-        if not meaning:
+    for raw_term, raw_meaning in normalize_glossary(data.get("glossary")).items():
+        term = clean_world_text(raw_term)
+        meaning = clean_world_text(raw_meaning)
+        if not term or not meaning:
             continue
         if has_root(term) or has_root(meaning):
             continue
@@ -313,19 +373,23 @@ def sanitize_world_style(data: Dict[str, Any], preset: Dict[str, Any]) -> Dict[s
             break
     if not glossary:
         glossary = dict(preset.get("fallback_glossary") or {})
-    touch = [t for t in normalize_touchstones(data.get("touchstones")) if not has_root(t)]
+    touch = []
+    for item in normalize_touchstones(data.get("touchstones")):
+        cleaned = clean_world_text(item)
+        if cleaned and not has_root(cleaned):
+            touch.append(cleaned)
     for anchor in preset.get("anchors") or []:
         if len(touch) >= EXPECTED_TOUCHSTONES:
             break
         if anchor not in touch:
             touch.append(anchor)
     touch = touch[:EXPECTED_TOUCHSTONES]
-    tension = str(data.get("tension") or "").strip()
+    tension = clean_world_text(data.get("tension"))
     if not tension or has_root(tension):
         tension = "各方为生计与权力争执不下，普通人被夹在中间。"
     if len(tension) > 120:
         tension = tension[:120]
-    player_hook = str(data.get("player_hook") or "").strip()
+    player_hook = clean_world_text(data.get("player_hook"))
     if not player_hook or has_root(player_hook):
         player_hook = "你因一桩旧债来到此地，必须想办法活下去。"
     if len(player_hook) > 120:

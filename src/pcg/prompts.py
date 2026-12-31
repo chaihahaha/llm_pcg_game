@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Sequence, Tuple
 
-from .terrain import legend_text
+from .terrain import TERRAIN, legend_text
 
 SYSTEM = (
     "你是一个开放世界沙盒生成与推演引擎，服务于一个文字 roguelike 游戏。"
@@ -138,6 +138,8 @@ def world_task(seed: int, hint: str = "", genre: str = "frontier",
         "（建议 6-10 字，如“乡里供奉的无名石龛”）；超过 12 字会被判不合格。\n"
         "3) 描述写玩家能懂的具体动作、物件、利害与生活细节"
         "（如“北境三郡连年歉收，盐价翻了三倍”），不要写“裂辉指数式衰减”这类看不懂的伪术语。\n"
+        "4) 除字段名与枚举值外，所有文本（世界名、纪元、国名、概要、关系备注等）"
+        "只能使用简体中文，不得夹带任何英文单词。\n"
         + (f"额外要求：{hint}\n" if hint else "")
         + fb
         + "\n输出 JSON（只输出一个对象）："
@@ -174,6 +176,7 @@ def region_task(seed: int, world_name: str, rx: int, ry: int, size: int, hint: s
         '"features":[{"name":"显著地点","kind":"地貌类型","desc":"描述(20-40字)"}],'
         '"hazards":["危险"],"summary":"区域概要(50-100字)"}\n'
         f"biome_mix 权重之和为 1，地形名只能取：{legend_text()}。features 2-4 个。"
+        "所有文本字段只能使用简体中文，不得夹带英文单词。"
     )
 
 
@@ -191,6 +194,7 @@ def zone_task(seed: int, region: Dict[str, Any], zx: int, zy: int, size: int) ->
         '"hazards":["危险"],"npc_seeds":[{"name":"人名","race":"民族","role":"身份","personality":"性格(10-20字)"}],'
         '"summary":"子区域概要(40-80字)"}\n'
         f"地形名只能取：{legend_text()}。features 2-4 个，npc_seeds 1-3 个。"
+        "所有文本字段只能使用简体中文，不得夹带英文单词。"
     )
 
 
@@ -225,6 +229,8 @@ def chunk_task(seed: int, zone: Dict[str, Any], cx: int, cy: int, size: int) -> 
         "这样图例和查看时就能解释这些符号，玩家不会看到一堆没有说明的字母。"
         "★ npcs 的 x/y 必须落在【可通行】的地形上（草甸/高草/沙地/农田/道路/遗迹等），"
         "不要把人放在森林(T)、山岩(#)、水(~)、熔岩(!)里，否则玩家永远走不到他身边。"
+        "所有文本字段（地名、概要、地物、人物、关系备注、地形本地叫法）"
+        "只能使用简体中文，不得夹带英文单词。"
     )
 
 
@@ -237,10 +243,42 @@ def tile_task(seed: int, tile: Dict[str, Any], zone_name: str, chunk_summary: st
         f"格上物体：{objects or '无'}\n"
         f"请为这一格（世界坐标 {tile.get('x')},{tile.get('y')}）写具体描述。输出 JSON："
         '{"name":"地形短名(2-6字)","desc":"感官化描述(30-60字)","detail":"再细看会注意到的细节(20-50字)"}'
+        "\n所有文本字段只能使用简体中文，不得夹带英文单词。"
     )
 
 
 # ---------------------------------------------------------------- evolution
+
+EVOLVE_CHANGES_DOC = (
+    "changes 每条按 type 填字段："
+    "object 用 {\"type\":\"object\",\"id\":既有物体编号(整数),\"desc\":\"更新后的完整现状，"
+    "保留旧貌线索\"}，彻底毁坏可用 {\"type\":\"object\",\"id\":整数,\"destroyed\":true}；"
+    "npc 用 {\"type\":\"npc\",\"name\":\"既有NPC名\",\"mood\":\"情绪\",\"status\":\"当前处境\","
+    "\"note\":\"发生了什么\",\"hp_delta\":整数,\"move\":[dx,dy]}；"
+    "relation 用 {\"type\":\"relation\",\"a_kind\":\"npc或nation\",\"a_name\":\"..\","
+    "\"b_kind\":\"npc或nation\",\"b_name\":\"..\",\"kind\":\"盟友|敌对|贸易|债主|亲属|师徒|世仇\","
+    "\"value\":-5到5的整数,\"note\":\"原因\"}；"
+    "tile 用 {\"type\":\"tile\",\"x\":世界坐标整数,\"y\":世界坐标整数,"
+    "\"terrain\":\"地形名\",\"desc\":\"变化描述\"}；"
+    "memory 用 {\"type\":\"memory\",\"name\":\"既有NPC名\",\"kind\":\"fact|promise|grudge|debt|goal\","
+    "\"text\":\"会记住的事\"}；"
+    "new_object 用 {\"type\":\"new_object\",\"x\":世界坐标,\"y\":世界坐标,\"kind\":\"物体类型\","
+    "\"name\":\"名称\",\"desc\":\"描述\"}；"
+    "new_npc 用 {\"type\":\"new_npc\",\"x\":世界坐标,\"y\":世界坐标,\"name\":\"人名\","
+    "\"race\":\"民族\",\"role\":\"身份\",\"personality\":\"性格\"}。"
+    "object 的最新现状必须写在 desc（不能只写 note）；relation 的 value 必须是整数，"
+    "不能填整句说明，且 kind 与 note 必须填写。"
+)
+
+EVOLVE_FOLLOWUP_PROMPT = (
+    "report_evolution 已收到。现在请只检查你刚写的事件与【本层近期历史】："
+    "若其中包含对既有物体、人物、格子、关系或记忆的具体状态改变"
+    "（如坍塌、损毁、荒废、草木冻死、熄灭、受伤、移动、情绪或关系变化、新出现的东西），"
+    "请立即调用 apply_changes 提交对应改动；若确实没有任何实体状态变化，不要调用工具，"
+    "只回复「无改动」。所有坐标使用世界坐标，既有物体用现状里的 #id 与更新后的 desc。"
+    + EVOLVE_CHANGES_DOC
+)
+
 
 def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
                 higher_digest: str, neighbor_digest: str, hour: int, day: int,
@@ -285,12 +323,17 @@ def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
         f"【本层近期历史】{local_digest or '无'}\n"
         f"【更高层级(LOD 更高)的演化结果】{higher_digest or '无'}\n"
         f"【相邻对象现状】{neighbor_digest or '无'}\n"
-        "请推演本层下一个时间步的变化。必须**先单独调用一次 report_evolution** 上报更新后的 "
-        "summary/history/weather/events；如有具体改动，再调用 apply_changes 提交"
-        "（每条改动按 type 填字段，npc/memory 的 name 必须是既有 NPC 的名字，不是 id；"
-        "所有 x/y 一律使用【世界坐标】，越界会被拒绝）。没有改动时不要调用 apply_changes。"
-        "必须与更高层级的历史走向自洽，变化要小而具体、避免每步剧变；"
-        "事件必须对应实际做出的改动。\n"
+        "请推演本层下一个时间步的变化。只调用一次 report_evolution，不要在正文里写分析、提纲、"
+        "编号列表或 Markdown；在参数里填写更新后的 summary/history/weather/events，"
+        "并在 changes 数组里逐条列出本步所有具体实体状态变化（确实没有实体变化时 changes 填 []）。"
+        "若系统在后续消息里要求你单独调用 apply_changes，再按同样格式提交。"
+        "事件必须对应实际改动：events 里写了什么坍塌、损毁、荒废、草木冻死、熄灭、受伤、移动、"
+        "情绪或关系变化、新出现的东西，changes 里就必须有对应的 object/npc/tile/relation/"
+        "new_object/new_npc 条目；【本层近期历史】或本次 events 提到既有物体损毁、变形或荒废时，"
+        "必须用 object 的 id 与更新后的 desc（或 destroyed:true）记录。\n"
+        f"{EVOLVE_CHANGES_DOC}\n"
+        "npc/memory 的 name 必须是既有 NPC 的名字，不是 id；所有 x/y 一律使用【世界坐标】，越界会被拒绝。"
+        "必须与更高层级的历史走向自洽，变化要小而具体、避免每步剧变。\n"
         f"{tile_rule}"
         "只有改写世界法则级别的事件才用 patch 类改动（大多数时间步不要产出）。"
         "relation/memory 里的名字必须是本层或相邻对象里已有的名字；"
@@ -299,6 +342,8 @@ def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
         "改写旧状态时必须把旧状态一并写进新描述；"
         "专有名词只能来自世界专名表（系统消息）与本层既有名称，禁止新造未入表的术语；"
         "若剧情确实必须引入新的核心概念，最多用 glossary_add 新增 1 个。"
+        "所有 summary/history/weather/era 文本、events.text 与改动里的名字、描述、备注、"
+        "理由和专名解释只能使用简体中文，不得夹带任何英文单词或英文标识符（枚举字段除外）。"
     )
 
 
@@ -334,6 +379,8 @@ def dialogue_task(seed: int, npc: Dict[str, Any], world_brief: str, place: str,
         "回答只能是威胁、咒骂、驱赶，或直接动手。"
         "回答后用 npc_reaction 声明情绪与行动；若本次对话确有新信息，用 remember 记下（0-2 条）；"
         "关系有变化时用 update_relation；若引出任务，用 update_quest。"
+        "回复正文与工具里的文本字段（记忆、备注、任务标题与概要）只能使用简体中文，"
+        "不得夹带任何英文单词（枚举字段按 schema 要求填写）。"
     )
 
 
@@ -346,6 +393,7 @@ def memory_consolidate_task(seed: int, npc: Dict[str, Any], memories: str) -> st
         "把这些记忆合并、去重、抽象成 5-8 条长期记忆：保留对身份、立场、恩怨、承诺、"
         "重大见闻至关重要的内容，丢弃无关细节，但**不得丢掉任何冲突、承诺、债务或人名**。输出 JSON："
         '{"memories":[{"kind":"fact|promise|grudge|debt|goal|history","about":"涉及的人或地","text":"记忆"}]}'
+        "about 与 text 只能使用简体中文，不得夹带任何英文单词（kind 枚举除外）。"
     )
 
 
@@ -369,8 +417,11 @@ def story_task(seed: int, player_brief: str, world_brief: str, recent: str,
         f"玩家已经经历过的事件线（必须与之一致，可以承接或收束，不得当作没发生过）：\n{saga or '（还没有）'}\n"
         f"上一个任务：{current or '无'}\n"
         f"{retry}"
-        "请设计接下来推动故事的一条任务线，用 propose_quest 提交。"
-        "要与当前地理、世界大势或当地传闻挂钩，规模可完成（数分钟到十几分钟）。"
+        "请设计接下来推动故事的一条任务线，直接调用 propose_quest 提交。"
+        "工具参数必须是一个 JSON 对象，明确填写非空的 title、summary、objective、stakes、hint，"
+        "并用 refs 数组列出实际引用的实体；不要只输出一段剧情正文，也不要把数组直接当作参数。"
+        "正文 content 可留空或只写一句引子，不要长篇散文。\n"
+        "任务线要与当前地理、世界大势或当地传闻挂钩，规模可完成（数分钟到十几分钟）。"
         "如果上一条线索未完成，应当推进它而不是凭空另起炉灶。"
         "禁止写与【当前地理与周边】矛盾的方位或地名；故事中的地名、人物、物体必须来自上面的名录、世界背景，"
         "或属于 ensure_entity。\n"
@@ -380,6 +431,8 @@ def story_task(seed: int, player_brief: str, world_brief: str, recent: str,
         "如果剧情必须出现一位名录里没有的新人物，只能把它写进 ensure_entity（最多 2 位，"
         "系统会在玩家附近把它真实生成到世界里），并在 refs 中以 kind=npc 引用同名；"
         "不得虚构未落地的角色。"
+        "title、summary、objective、stakes、hint 以及 ensure_entity 中的人物文本"
+        "只能使用简体中文，不得夹带任何英文单词（枚举字段与 refs.kind 除外）。"
     )
 
 
@@ -452,7 +505,13 @@ def action_task(seed: int, intent: str, player_brief: str, scene: str, inventory
         "不要只写空话不做效果。\n"
         "3) 若这是一个值得反复使用的通用动作，用 register_action 登记（同时给出本次效果工具）。\n"
         "4) 若玩家表达的是改变世界规则的意愿，才使用 apply_rule 或 apply_code，并给出理由；"
-        "沙箱代码的限制见 apply_code 工具说明。"
+        "沙箱代码的限制见 apply_code 工具说明。\n"
+        "5) 所有自然语言字段（name/title/desc/detail/text/status/note/reason 等）"
+        "和叙事正文只能使用简体中文，不得夹带任何英文单词、英文标识符或英文状态名；"
+        "register_action.name 是唯一例外，可用英文或拼音短名。\n"
+        "6) 叙事正文只写玩家能直接看到、听到或感受到的故事画面与结果，"
+        "不要输出分析过程、可行性判断、规则说明、注释、Markdown 标记（如 **、#、```）、"
+        "清单或向系统/玩家征求确认的元话语；不可行时直接用一句符合世界口吻的话说明失败原因。"
     )
 
 
@@ -494,7 +553,8 @@ def flavor_task(seed: int, attacker: str, defender: str, result: str, place: str
     return (
         f"[[TASK:flavor]][[SEED:{seed}]]\n"
         f"{place} 中，{attacker} 对 {defender} 发起攻击，结果：{result}。\n"
-        "用一句 15-30 字的战报描写，只写画面，不要数值。输出 JSON：{\"text\":\"...\"}"
+        "用一句 15-30 字的战报描写，只写画面，不要数值，只能使用简体中文，不得夹带英文单词。"
+        '输出 JSON：{"text":"..."}'
     )
 
 
@@ -541,17 +601,77 @@ _ACTION_ZH = {
     "burned_out": "熄灭", "spoiled": "腐坏", "transformed": "发生变化",
     "destroyed": "被毁", "generated": "生成", "world_created": "世界诞生",
     "quest_started": "任务开始", "killed": "被杀", "witnessed_kill": "目击凶案",
+    "attacked": "遭到袭击", "killed_me": "被人杀害", "morale_gain": "士气振作",
+    "wary": "警觉起来", "morale_drop": "士气受挫",
 }
 _CAUSE_ZH = {
     "hunger": "饥饿", "fatigue": "疲惫", "anger": "愤怒", "starvation": "饿死",
     "rest": "休息", "forage": "采集", "eat": "进食",
+    "witnessed_kill": "目击凶案", "rival_died": "宿敌死亡",
 }
 _FACT_FIELD_ZH = {
     "actor": "人物", "actor_id": "编号", "target": "对象", "target_id": "对象编号",
     "cause": "原因", "into": "变为", "by": "加害者", "damage": "伤害", "hp": "生命",
     "note": "备注", "quest": "任务", "name": "名称", "era": "纪元", "morale": "士气",
-    "kind": "类别", "value": "数值", "action": "动作",
+    "kind": "类别", "value": "数值", "action": "动作", "terrain": "地形",
+    "killer": "凶手", "victim": "死者", "victim_id": "死者编号", "lod": "层级",
+    "attacker": "攻击者", "relation": "关系", "stance": "态度",
 }
+_RELATION_VALUE_ZH = {
+    "friend": "朋友", "rival": "仇敌", "stranger": "陌生人",
+    "ally": "盟友", "hostile": "敌对", "neutral": "中立",
+}
+_STANCE_ZH = {
+    "hostile": "敌视", "pleased": "快意", "wary": "戒备", "neutral": "中立",
+    "friend": "亲近",
+}
+_MEMORY_ACTION_ZH = {
+    "attacked": "遭到袭击", "killed_me": "被人杀害", "witnessed_kill": "目击凶案",
+    "killed": "目击死亡", "turned_hostile": "与人反目", "calmed_down": "平息怒气",
+}
+
+
+def engine_memory_to_chinese(text: str) -> str:
+    """Render an engine-structured ``action=... key=value`` memory in Chinese.
+
+    The simulation writes compact ASCII facts (``action=attacked attacker=旅人
+    damage=5``) so the engine stays deterministic.  Those rows used to be
+    injected verbatim into NPC dialogue prompts and audit material, where the
+    model could echo ``action=``/``stranger`` back into prose.  This keeps the
+    storage format untouched while giving every reader a pure-Chinese sentence.
+    """
+    from .tokens import strip_english
+
+    raw = str(text or "").strip()
+    if not raw.startswith("action="):
+        return raw
+    data: Dict[str, str] = {}
+    for token in raw.split():
+        if "=" not in token:
+            continue
+        key, value = token.split("=", 1)
+        if key and value:
+            data[key.strip()] = value.strip()
+    action = data.pop("action", "")
+    if not action:
+        return raw
+    parts: List[str] = []
+    for key, value in data.items():
+        if key == "relation":
+            shown = _RELATION_VALUE_ZH.get(value, "有来往")
+        elif key == "stance":
+            shown = _STANCE_ZH.get(value, "保持戒备")
+        elif key == "cause":
+            shown = _CAUSE_ZH.get(value, "事出有因")
+        elif key == "damage":
+            shown = f"{value}点"
+        else:
+            shown = value
+        label = _FACT_FIELD_ZH.get(key, "细节")
+        parts.append(f"{label} {shown}")
+    label = _MEMORY_ACTION_ZH.get(action, "经历变故")
+    line = label + ("：" + "，".join(parts) if parts else "")
+    return strip_english(line).strip() or "经历了一件事"
 
 
 def fact_to_chinese(ev: Dict[str, Any]) -> str:
@@ -572,6 +692,8 @@ def fact_to_chinese(ev: Dict[str, Any]) -> str:
         label = _FACT_FIELD_ZH.get(key, key)
         if key == "cause":
             value = _CAUSE_ZH.get(str(value), str(value))
+        elif key == "terrain":
+            value = TERRAIN.get(str(value), ("", "", "野外"))[2]
         elif key == "actor":
             value = str(value)
         parts.append(f"{label}={value}")

@@ -28,8 +28,46 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from pcg.config import load_config  # noqa: E402
 from pcg.game import Game  # noqa: E402
+from pcg.terrain import is_solid  # noqa: E402
 
 A_START = (72, 72)
+
+
+def _free_adjacent(game: Game, x: int, y: int):
+    """Find a walkable, unoccupied tile next to an NPC for talk/attack."""
+    wid = game.world_id
+    for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0),
+                   (1, 1), (-1, 1), (1, -1), (-1, -1)):
+        nx, ny = x + dx, y + dy
+        tile = game.store.get_tile(wid, nx, ny)
+        if tile is None or is_solid(tile["terrain"]):
+            continue
+        if any(o.get("solid") for o in game.store.objects_at(wid, nx, ny)):
+            continue
+        if game.store.npcs_at(wid, nx, ny):
+            continue
+        return nx, ny
+    return None
+
+
+def _talk_to_nearest(game: Game, cx: int, cy: int, radius: int, lines: List[str]) -> None:
+    """Walk next to the nearest living NPC and actually hold the dialogue.
+
+    ``npcs_near`` returns rows ordered by id, not distance, and talk requires
+    adjacency (Manhattan distance <= 2).  Calling ``talk <name>`` from the
+    arrival point therefore failed silently in long runs and left NPC memory
+    empty even though the scenario claimed to have talked.
+    """
+    npcs = sorted(game.store.npcs_near(game.world_id, cx, cy, radius, limit=30),
+                  key=lambda n: abs(n["x"] - cx) + abs(n["y"] - cy))
+    for npc in npcs:
+        spot = _free_adjacent(game, npc["x"], npc["y"])
+        if not spot:
+            continue
+        game.teleport(*spot)
+        for line in lines:
+            _quiet(game, f"talk {npc['name']} {line}")
+        return
 
 
 class Snapshot:
@@ -205,7 +243,7 @@ def check_history_preserved(before: Snapshot, after: Snapshot,
 
 def check_relationships(game: Game, notes: List[str], problems: List[str]) -> None:
     store, wid = game.store, game.world_id
-    rels = store.list_relations(wid)
+    rels = store.list_relations(wid, limit=None)
     nations = store.list_nations(wid)
     nation_rel = sum(1 for r in rels if r["a_kind"] == "nation")
     npc_rel = sum(1 for r in rels if r["a_kind"] == "npc")
@@ -266,13 +304,19 @@ def audit_with_llm(game: Game, a_before: "Snapshot", a_after: "Snapshot",
     parts.append("\n## A 区/世界事件流水（按时间）")
     for e in sorted(store.recent_events(wid, limit=30), key=lambda x: x["tick"]):
         lod = {0: "世界", 1: "区域", 2: "子区域", 3: "地块"}.get(e["lod"], "?")
-        parts.append(f"- 第{e['tick'] // 24 + 1}天[{lod}] {e['summary'][:80]}")
+        body = (e.get("summary") or "").strip()
+        if not body:
+            body = prompts.fact_to_chinese(e)
+            body = body.split(" ", 1)[1] if " " in body else body
+        parts.append(f"- 第{e['tick'] // 24 + 1}天[{lod}] {body[:80]}")
     parts.append("\n## NPC 长期记忆")
     for npc in store.npcs_near(wid, *A_START, 60, limit=12):
         mem = store.npc_memories(npc["id"], limit=8)
         if mem:
             parts.append(f"- {npc['name']}（{npc['role']}，{npc['mood']}）")
-            parts.extend(f"    · [{m['kind']}] {m['text'][:70]}" for m in mem)
+            parts.extend(f"    · [{m['kind']}] "
+                         f"{prompts.engine_memory_to_chinese(str(m['text'] or ''))[:70]}"
+                         for m in mem)
     parts.append("\n## 关系图")
     for r in store.list_relations(wid, limit=30):
         parts.append(f"- {r['a_name']} --{r['kind']}({r['value']})--> {r['b_name']}"
@@ -306,10 +350,19 @@ def audit_with_llm(game: Game, a_before: "Snapshot", a_after: "Snapshot",
     return {"verdict": verdict, "contradictions": findings}
 
 
+def _config_path(args):
+    if args.config:
+        return args.config
+    if args.mock:
+        return None
+    local = os.path.join(ROOT, "configs", "local9931.json")
+    return local if os.path.exists(local) else None
+
+
 def run(args) -> int:
     global _STATUS_PATH
     _STATUS_PATH = args.status
-    cfg = load_config(None, {
+    cfg = load_config(_config_path(args), {
         "llm": {"mock": bool(args.mock), "cache_path": args.cache},
         "game": {"db_path": args.db},
     })
@@ -337,18 +390,13 @@ def run(args) -> int:
         a_before = snapshot(game, *A_START, args.radius)
 
         # meet and talk to an NPC if one is around, so memory has something to store
-        npcs = game.store.npcs_near(game.world_id, *A_START, 30, limit=1)
-        if npcs:
-            _quiet(game, f"talk {npcs[0]['name']} 你好，你在这里做什么？")
-            _quiet(game, "talk 我们以前见过吗？")
+        _talk_to_nearest(game, *A_START, 30, ["你好，你在这里做什么？", "我们以前见过吗？"])
 
         far = (A_START[0] + args.distance, A_START[1] + args.distance)
         say(f"[2] 远行到 {far} …")
         game.teleport(*far)
         _quiet(game, "newstory")
-        npcs_far = game.store.npcs_near(game.world_id, *far, 30, limit=2)
-        for n in npcs_far:
-            _quiet(game, f"talk {n['name']} 这边有什么新鲜事？")
+        _talk_to_nearest(game, *far, 30, ["这边有什么新鲜事？"])
         say(f"[3] 在远处等待 {args.hours} 小时…")
         _quiet(game, f"wait {args.hours}")
         far_snap = snapshot(game, *far, args.radius)
@@ -442,17 +490,19 @@ def _write_report(path: str, game: Game, world: dict, a_before: Snapshot,
           f"{n['hp']}/{n['hp_max']} | ({n['x']},{n['y']}) |")
 
     w("\n## 关系图")
-    for r in store.list_relations(wid):
+    for r in store.list_relations(wid, limit=None):
         w(f"- {r['a_kind']}:{r['a_name']} --{r['kind']}({r['value']})--> "
           f"{r['b_kind']}:{r['b_name']}  {(r['note'] or '')[:60]}")
 
     w("\n## NPC 长期记忆")
+    from pcg import prompts
     for npc in store.npcs_near(wid, *A_START, 40, limit=30):
         mem = store.npc_memories(npc["id"], limit=8)
         if mem:
             w(f"- **{npc['name']}**（{npc['role']}）")
             for m in mem:
-                w(f"  - [第{m['tick']//24+1}天] ({m['kind']}) {m['text']}")
+                text = prompts.engine_memory_to_chinese(str(m.get("text") or ""))
+                w(f"  - [第{m['tick']//24+1}天] ({m['kind']}) {text}")
 
     w("\n## 任务线")
     for s in reversed(store.story_history(wid, limit=20)):
@@ -461,7 +511,11 @@ def _write_report(path: str, game: Game, world: dict, a_before: Snapshot,
     w("\n## 事件（A 区 / 世界）")
     for e in sorted(store.recent_events(wid, limit=40), key=lambda x: x["tick"]):
         lod = {0: "世界", 1: "区域", 2: "子区域", 3: "地块"}.get(e["lod"], "?")
-        w(f"- [第{e['tick']//24+1}天·{lod}] {e['summary'][:110]}")
+        body = (e.get("summary") or "").strip()
+        if not body:
+            body = prompts.fact_to_chinese(e)
+            body = body.split(" ", 1)[1] if " " in body else body
+        w(f"- [第{e['tick']//24+1}天·{lod}] {body[:110]}")
 
     w("\n## 远行地 B 的状态")
     for nid, n in far_snap.npcs.items():
@@ -475,6 +529,8 @@ def _write_report(path: str, game: Game, world: dict, a_before: Snapshot,
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mock", action="store_true", help="用确定性 Mock（秒级，查结构性缺陷）")
+    ap.add_argument("--config", default="",
+                    help="配置文件（真实模式默认 configs/local9931.json）")
     ap.add_argument("--db", default=os.path.join(ROOT, "data", "qa.db"))
     ap.add_argument("--cache", default=os.path.join(ROOT, "data", "qa_cache.db"))
     ap.add_argument("--seed", type=int, default=2026)
@@ -497,7 +553,7 @@ def main() -> int:
 
 
 def audit_only(args) -> int:
-    cfg = load_config(None, {
+    cfg = load_config(_config_path(args), {
         "llm": {"mock": bool(args.mock), "cache_path": args.cache},
         "game": {"db_path": args.db},
     })

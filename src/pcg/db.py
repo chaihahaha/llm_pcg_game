@@ -276,6 +276,17 @@ def _loads(text: Optional[str], default: Any) -> Any:
         return default
 
 
+def _load_dict(text: Optional[str], default: Optional[dict] = None) -> dict:
+    """JSON blob that must be an object; a corrupt/non-dict value becomes {}.
+
+    A hand-edited or partially damaged save containing ``data_json='[1]'``
+    used to make every later ``.get()`` call crash the game on load.
+    """
+    fallback = {} if default is None else default
+    value = _loads(text, fallback)
+    return value if isinstance(value, dict) else fallback
+
+
 CACHE_SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS llm_cache (
@@ -371,6 +382,24 @@ class Store:
             (k, _dumps(v)),
         )
 
+    def get_world_tick(self, world_id: int, default: int = 0) -> int:
+        """Per-world clock.  Old single-world saves fall back to the legacy
+        global ``tick`` key until their world advances once."""
+        row = self.conn.execute(
+            "SELECT v FROM meta WHERE k=?", (f"tick:{int(world_id)}",)).fetchone()
+        if row is not None:
+            try:
+                return int(_loads(row["v"], 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        try:
+            return int(self.get_meta("tick", default) or 0)
+        except (TypeError, ValueError, OverflowError):
+            return int(default)
+
+    def set_world_tick(self, world_id: int, tick: int) -> None:
+        self.set_meta(f"tick:{int(world_id)}", int(tick))
+
     # ----------------------------------------------------------------- world
     def create_world(self, name: str, seed: int, era: str, summary: str, data: dict, tick: int = 0) -> int:
         cur = self.conn.execute(
@@ -403,7 +432,7 @@ class Store:
     @staticmethod
     def _world(row: sqlite3.Row) -> dict:
         d = dict(row)
-        d["data"] = _loads(d.pop("data_json", "{}"), {})
+        d["data"] = _load_dict(d.pop("data_json", "{}"))
         return d
 
     # ------------------------------------------------------------------ nodes
@@ -501,7 +530,7 @@ class Store:
     @staticmethod
     def _node(row: sqlite3.Row) -> dict:
         d = dict(row)
-        d["data"] = _loads(d.pop("data_json", "{}"), {})
+        d["data"] = _load_dict(d.pop("data_json", "{}"))
         return d
 
     # ------------------------------------------------------------------ tiles
@@ -550,7 +579,7 @@ class Store:
     @staticmethod
     def _tile(row: sqlite3.Row) -> dict:
         d = dict(row)
-        d["data"] = _loads(d.pop("data_json", "{}"), {})
+        d["data"] = _load_dict(d.pop("data_json", "{}"))
         return d
 
     # ---------------------------------------------------------------- objects
@@ -618,19 +647,25 @@ class Store:
         state["was_name"] = obj["name"]
         if obj.get("desc"):
             state["last_desc"] = obj["desc"]
-        # Retag so no reader can mistake the remnant for the intact thing.  The
-        # *wording* of the ruin is the model's job (it re-describes the tile on
-        # inspect); here we only flip structured state.
+        # Destruction is a change of state, not identity: keep the original
+        # kind (a dead tree stays a plant remnant) and only flip alive/hp.
+        # If the caller gave no new wording, keep a visible remnant description
+        # derived from the old one instead of blanking the object.
+        new_desc = str(desc or "").strip()[:200]
+        if not new_desc:
+            prev = str(obj.get("desc") or "").strip()
+            new_desc = (f"已成残迹（原为：{prev[:120]}）" if prev
+                        else f"{obj['name']}已毁，只剩残迹。")
         self.conn.execute(
-            "UPDATE objects SET alive=0, hp=0, kind='ruin', desc=?, state_json=?,"
+            "UPDATE objects SET alive=0, hp=0, desc=?, state_json=?,"
             " updated_tick=? WHERE id=?",
-            (desc[:200], _dumps(state), tick, obj_id),
+            (new_desc, _dumps(state), tick, obj_id),
         )
 
     @staticmethod
     def _obj(row: sqlite3.Row) -> dict:
         d = dict(row)
-        d["state"] = _loads(d.pop("state_json", "{}"), {})
+        d["state"] = _load_dict(d.pop("state_json", "{}"))
         return d
 
     # ------------------------------------------------------------------- npcs
@@ -700,11 +735,20 @@ class Store:
         return [self._npc(r) for r in rows]
 
     def list_objects(self, world_id: int, alive_only: bool = True,
-                     limit: int = 500) -> List[dict]:
+                     limit: int | None = 500, kinds: Optional[List[str]] = None) -> List[dict]:
         q = "SELECT * FROM objects WHERE world_id=?"
+        params: List[Any] = [world_id]
         if alive_only:
             q += " AND alive=1"
-        rows = self.conn.execute(q + " ORDER BY id LIMIT ?", (world_id, limit)).fetchall()
+        if kinds:
+            marks = ",".join("?" for _ in kinds)
+            q += f" AND kind IN ({marks})"
+            params += list(kinds)
+        q += " ORDER BY id"
+        if limit is not None:
+            q += " LIMIT ?"
+            params.append(int(limit))
+        rows = self.conn.execute(q, params).fetchall()
         return [self._obj(r) for r in rows]
 
     def count_npcs(self, world_id: int, alive_only: bool = True) -> int:
@@ -716,7 +760,7 @@ class Store:
     @staticmethod
     def _npc(row: sqlite3.Row) -> dict:
         d = dict(row)
-        d["state"] = _loads(d.pop("state_json", "{}"), {})
+        d["state"] = _load_dict(d.pop("state_json", "{}"))
         return d
 
     # ---------------------------------------------------------------- nations
@@ -757,7 +801,7 @@ class Store:
         for r in rows:
             d = dict(r)
             d["resources"] = _loads(d.pop("resources_json", "[]"), [])
-            d["relations"] = _loads(d.pop("relations_json", "{}"), {})
+            d["relations"] = _load_dict(d.pop("relations_json", "{}"))
             out.append(d)
         return out
 
@@ -794,7 +838,8 @@ class Store:
             )
 
     def list_relations(self, world_id: int, kind: str | None = None,
-                       name: str | None = None, limit: int = 200) -> List[dict]:
+                       name: str | None = None, limit: int | None = 200,
+                       nonzero_only: bool = False) -> List[dict]:
         q = "SELECT * FROM relations WHERE world_id=?"
         params: List[Any] = [world_id]
         if kind:
@@ -803,8 +848,12 @@ class Store:
         if name:
             q += " AND (a_name=? OR b_name=?)"
             params += [name, name]
-        q += " ORDER BY id LIMIT ?"
-        params.append(limit)
+        if nonzero_only:
+            q += " AND value != 0"
+        q += " ORDER BY id"
+        if limit is not None:
+            q += " LIMIT ?"
+            params.append(int(limit))
         return [dict(r) for r in self.conn.execute(q, params).fetchall()]
 
     def relations_for(self, world_id: int, ref_kind: str, ref_name: str,
@@ -882,7 +931,18 @@ class Store:
             " VALUES(?,?,?,?,?,?,?,?,?,?)",
             (world_id, tick, lod, node_id, x, y, kind, summary, _dumps(data or {}), source),
         )
+        # keep the event log bounded even if evolution (which normally prunes)
+        # is disabled; the global rowid is fine as a cheap periodic trigger
+        if int(cur.lastrowid) % 128 == 0:
+            self.prune_events(world_id)
         return int(cur.lastrowid)
+
+    def has_event_text(self, world_id: int, tick: int, summary: str) -> bool:
+        """Exact duplicate guard: adjacent chunks often report the same event."""
+        row = self.conn.execute(
+            "SELECT 1 FROM events WHERE world_id=? AND tick=? AND summary=?"
+            " LIMIT 1", (world_id, tick, summary[:200])).fetchone()
+        return row is not None
 
     def pending_events(self, world_id: int, limit: int = 20) -> List[dict]:
         """Engine facts that have not been turned into prose yet."""
@@ -892,7 +952,7 @@ class Store:
         out = []
         for r in rows:
             d = dict(r)
-            d["data"] = _loads(d.pop("data_json", "{}"), {})
+            d["data"] = _load_dict(d.pop("data_json", "{}"))
             out.append(d)
         return out
 
@@ -901,7 +961,7 @@ class Store:
         if not row:
             return None
         d = dict(row)
-        d["data"] = _loads(d.pop("data_json", "{}"), {})
+        d["data"] = _load_dict(d.pop("data_json", "{}"))
         return d
 
     def set_event_summary(self, event_id: int, text: str) -> None:
@@ -930,7 +990,7 @@ class Store:
         out = []
         for r in rows:
             d = dict(r)
-            d["data"] = _loads(d.pop("data_json", "{}"), {})
+            d["data"] = _load_dict(d.pop("data_json", "{}"))
             out.append(d)
         return out
 
@@ -952,7 +1012,7 @@ class Store:
         out = []
         for r in rows:
             d = dict(r)
-            d["data"] = _loads(d.pop("data_json", "{}"), {})
+            d["data"] = _load_dict(d.pop("data_json", "{}"))
             out.append(d)
         return list(reversed(out))
 
@@ -965,7 +1025,7 @@ class Store:
         out = []
         for r2 in rows:
             d = dict(r2)
-            d["data"] = _loads(d.pop("data_json", "{}"), {})
+            d["data"] = _load_dict(d.pop("data_json", "{}"))
             out.append(d)
         return out
 
@@ -1020,7 +1080,7 @@ class Store:
         if not row:
             return None
         d = dict(row)
-        d["data"] = _loads(d.pop("data_json", "{}"), {})
+        d["data"] = _load_dict(d.pop("data_json", "{}"))
         return d
 
     def story_history(self, world_id: int, limit: int = 10) -> List[dict]:
@@ -1046,7 +1106,7 @@ class Store:
         if not row:
             return None
         d = dict(row)
-        d["state"] = _loads(d.pop("state_json", "{}"), {})
+        d["state"] = _load_dict(d.pop("state_json", "{}"))
         return d
 
     def update_player(self, world_id: int, **fields) -> None:
@@ -1117,7 +1177,7 @@ class Store:
         out = []
         for r in rows:
             d = dict(r)
-            d["spec"] = _loads(d.pop("spec_json", "{}"), {})
+            d["spec"] = _load_dict(d.pop("spec_json", "{}"))
             out.append(d)
         return out
 

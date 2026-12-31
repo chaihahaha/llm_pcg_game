@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from .entities import normalize_inventory
 from .terrain import is_solid, normalize, normalize_kind
 
 MAX_REACH = 3          # Chebyshev distance from the player for world edits
@@ -94,7 +95,7 @@ class EffectContext:
             else:
                 x = px + int(eff.get("dx", 0) or 0)
                 y = py + int(eff.get("dy", 0) or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if max(abs(x - px), abs(y - py)) > MAX_REACH:
             return None
@@ -177,7 +178,7 @@ def _apply_one(ctx: EffectContext, eff: Dict[str, Any]) -> Optional[str]:
         else:
             try:
                 solid = 1 if int(eff.get("solid", 0) or 0) else 0
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 solid = 0
         if solid:
             if ctx.player is not None and (ctx.player.x, ctx.player.y) == (x, y):
@@ -196,7 +197,7 @@ def _apply_one(ctx: EffectContext, eff: Dict[str, Any]) -> Optional[str]:
     if op == "destroy_object":
         try:
             oid = int(eff.get("id"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         obj = store.get_object(oid)
         if not obj or not obj.get("alive", 1):
@@ -306,11 +307,12 @@ def _apply_one(ctx: EffectContext, eff: Dict[str, Any]) -> Optional[str]:
             return None
         try:
             qty = max(1, min(20, int(eff.get("qty", 1) or 1)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             qty = 1
-        inv = dict((ctx.player.data.get("state") or {}).get("inventory") or {})
-        inv[item] = int(inv.get(item, 0)) + qty
-        state = dict(ctx.player.data.get("state") or {})
+        state = ctx.player.data.get("state")
+        state = dict(state) if isinstance(state, dict) else {}
+        inv = normalize_inventory(state.get("inventory"))
+        inv[item] = min(10 ** 9, inv.get(item, 0) + qty)
         state["inventory"] = inv
         store.update_player(wid, state=state)
         ctx.player.refresh()
@@ -406,7 +408,7 @@ def _apply_one(ctx: EffectContext, eff: Dict[str, Any]) -> Optional[str]:
 def _vital(ctx: EffectContext, op: str, eff: Dict[str, Any]) -> Optional[str]:
     try:
         amount = int(eff.get("amount", 1) or 1)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         amount = 1
     amount = max(1, min(50, amount))
     store, wid = ctx.store, ctx.world_id

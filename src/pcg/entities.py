@@ -20,6 +20,25 @@ _DIRS = {
 }
 
 
+def normalize_inventory(value: Any) -> Dict[str, int]:
+    """Tolerate corrupted or legacy inventory data in old save files."""
+    if not isinstance(value, dict):
+        return {}
+    out: Dict[str, int] = {}
+    for key, raw in value.items():
+        if not isinstance(key, str):
+            key = str(key)
+        if isinstance(raw, bool):
+            continue
+        try:
+            qty = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if qty > 0:
+            out[key[:80]] = min(qty, 10 ** 9)
+    return out
+
+
 class Player:
     def __init__(self, store: Store, world_id: int, rules=None):
         self.store = store
@@ -78,7 +97,10 @@ class Player:
 
     @property
     def inventory(self) -> Dict[str, int]:
-        return dict((self.data.get("state") or {}).get("inventory") or {})
+        state = self.data.get("state")
+        if not isinstance(state, dict):
+            return {}
+        return normalize_inventory(state.get("inventory"))
 
     def gain_xp(self, amount: int) -> List[str]:
         msgs: List[str] = []
@@ -109,27 +131,35 @@ def can_enter(store: Store, world_id: int, x: int, y: int, rules=None) -> Tuple[
     objs = store.objects_at(world_id, x, y) if tile is not None else []
 
     if tile is not None:
-        blocked_reason = None
-        if is_solid(tile["terrain"]):
-            blocked_reason = f"{tile.get('name') or tile['terrain']} 挡住了去路。"
-        if blocked_reason is None:
-            for obj in objs:
-                if obj.get("solid"):
-                    blocked_reason = f"{obj['name']} 挡住了去路。"
-                    break
+        terrain = str(tile.get("terrain") or "grass")
+        terrain_block: Optional[str] = None
+        object_block: Optional[str] = None
+        if is_solid(terrain):
+            terrain_block = f"{tile.get('name') or terrain} 挡住了去路。"
+        for obj in objs:
+            if obj.get("solid"):
+                object_block = f"{obj['name']} 挡住了去路。"
+                break
         if rules is not None:
-            passable = rules.is_terrain_passable(tile["terrain"], not is_solid(tile["terrain"]))
+            passable = rules.is_terrain_passable(terrain, not is_solid(terrain))
             hook = rules.call("can_enter", {
-                "terrain": tile["terrain"], "x": x, "y": y, "base_blocked": blocked_reason is not None,
+                "terrain": terrain, "x": x, "y": y,
+                "base_blocked": terrain_block is not None or object_block is not None,
                 "has_object": bool(objs), "name": tile.get("name") or "",
             }, default=None)
             if hook is True:
-                blocked_reason = None          # the world's laws now allow it
+                terrain_block = None          # the world's laws now allow it
+                object_block = None
             elif hook is False:
-                return False, f"某种力量阻止你进入{tile['terrain']}。"
-            elif hook is None and passable and blocked_reason and blocked_reason.startswith(
-                    tile.get("name") or tile["terrain"]):
-                blocked_reason = None          # terrain was made passable by a rule
+                return False, f"某种力量阻止你进入{terrain}。"
+            elif hook is None:
+                if passable:
+                    terrain_block = None      # terrain was made passable by a rule
+                elif terrain_block is None:
+                    # extra_solid_terrain (or another law) blocked an otherwise
+                    # passable tile; a solid object on top still blocks too
+                    terrain_block = f"某种力量阻止你进入{terrain}。"
+        blocked_reason = object_block or terrain_block
         if blocked_reason:
             return False, blocked_reason
 
@@ -342,7 +372,7 @@ def attack(store: Store, world_id: int, player: Player, npc: dict, tick: int,
         }, default=None)
         try:
             dmg = max(1, int(hooked)) if hooked is not None else base
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             dmg = base
     npc_hp = int(npc["hp"]) - dmg
     log.append(f"你击中 {npc['name']}，造成 {dmg} 点伤害。")

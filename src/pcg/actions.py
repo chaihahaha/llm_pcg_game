@@ -15,6 +15,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import prompts
 from .config import cfg_get
 from .effects import EffectContext, apply_program
+from .entities import normalize_inventory
+from .genres import clean_world_text
 from .llm import ToolsUnsupported, parse_json_loose
 from .rng import hash_int
 from .terrain import default_desc, symbol_of
@@ -47,7 +49,7 @@ def _model_hours(value: Any) -> Optional[int]:
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(num) or num < 0:
         return None
@@ -83,12 +85,46 @@ class ActionResolver:
             return parsed
         return None
 
-    @staticmethod
-    def _normalize_action(data: Any) -> Dict[str, Any]:
+    # Natural-language keys inside action programs.  Technical keys (terrain,
+    # kind, op, key, value, source, hook, expr, register_action.name) stay as-is.
+    _TEXT_KEYS = ("name", "desc", "detail", "text", "item", "about", "note", "reason",
+                  "status", "mood", "race", "role", "personality", "appearance",
+                  "title", "description")
+
+    @classmethod
+    def _clean_program_text(cls, data: dict) -> None:
+        def clean_obj(obj: Any, keys: tuple) -> None:
+            if not isinstance(obj, dict):
+                return
+            for key in keys:
+                if isinstance(obj.get(key), str):
+                    obj[key] = clean_world_text(obj[key])
+
+        data["narrative"] = (clean_world_text(data.get("narrative") or "")
+                             or "你尝试了一下，但没有成功。")
+        effects = data.get("effects")
+        if isinstance(effects, list):
+            for eff in effects:
+                clean_obj(eff, cls._TEXT_KEYS)
+        patches = data.get("patches")
+        if isinstance(patches, list):
+            for patch in patches:
+                clean_obj(patch, ("reason", "name"))
+        clean_obj(data.get("patch"), ("reason", "name"))
+        new_action = data.get("new_action")
+        if isinstance(new_action, dict):
+            clean_obj(new_action, ("title", "description"))
+            if isinstance(new_action.get("effects"), list):
+                for eff in new_action["effects"]:
+                    clean_obj(eff, cls._TEXT_KEYS)
+
+    @classmethod
+    def _normalize_action(cls, data: Any) -> Dict[str, Any]:
         if not isinstance(data, dict):
             data = {}
         data.setdefault("feasible", False)
         data.setdefault("narrative", "你尝试了一下，但没有成功。")
+        cls._clean_program_text(data)
         return data
 
     # ------------------------------------------------------------------ view
@@ -134,7 +170,8 @@ class ActionResolver:
         return "\n".join(lines)
 
     def inventory(self, player) -> str:
-        inv = ((player.data.get("state") or {}).get("inventory") or {})
+        state = player.data.get("state")
+        inv = normalize_inventory(state.get("inventory") if isinstance(state, dict) else None)
         return "、".join(f"{k}x{v}" for k, v in inv.items()) if inv else "（空）"
 
     def learned_digest(self) -> str:
@@ -187,7 +224,7 @@ class ActionResolver:
 
     def apply(self, player, program: Dict[str, Any]) -> List[str]:
         ctx = EffectContext(self.store, self.wm.world_id, self.wm, self.rules, player,
-                            tick=int(self.store.get_meta("tick", 0) or 0),
+                            tick=self.store.get_world_tick(self.wm.world_id),
                             narrator=self.narrator, actions=self, logger=self.logger)
         return apply_program(ctx, program)
 
@@ -232,13 +269,17 @@ class ActionResolver:
             return 0
         base = max(0, int(self.estimate_hours(program)))
         model_raw = _model_hours(program.get("cost_hours"))
-        if model_raw is not None:
-            base = min(base, model_raw)
+        if model_raw is not None and base > 0:
+            # downward clamp only.  Physical/terrain effects must never become
+            # instantaneous because the model wrote 0 or 0.5; pure rule/code
+            # patches may still be declared free.
+            floor = 1 if self._estimate_effect_hours(program.get("effects")) > 0 else 0
+            base = min(base, max(floor, model_raw))
         cap = int(cfg_get(self.cfg, "actions.max_hours", 24))
         hours = max(0, min(cap, base))
         try:
             mult = float(self.rules.get("action_cost_multiplier", 1.0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             mult = 1.0
         return int(round(hours * mult))
 
@@ -255,7 +296,7 @@ class ActionResolver:
             if isinstance(player, dict):
                 try:
                     px, py = int(player.get("x", 0)), int(player.get("y", 0))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     px = py = None
             else:
                 try:
@@ -281,7 +322,7 @@ class ActionResolver:
                             y = int(eff.get("y", py))
                             eff["dx"] = x - px
                             eff["dy"] = y - py
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, OverflowError):
                             pass
                     eff.pop("x", None)
                     eff.pop("y", None)
@@ -299,8 +340,8 @@ class ActionResolver:
             return False, ""
         code_hours = self._estimate_effect_hours(effects)
         model_raw = _model_hours(spec.get("cost_hours"))
-        if model_raw is not None:
-            code_hours = min(code_hours, model_raw)
+        if model_raw is not None and code_hours > 0:
+            code_hours = min(code_hours, max(1, model_raw))
         payload = {
             "effects": effects,
             "cost_hours": max(0, int(code_hours)),

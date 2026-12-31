@@ -22,6 +22,7 @@ from . import prompts
 from .config import cfg_get
 from .db import Store
 from .genres import (
+    clean_world_text,
     looks_like_terrain_labels,
     normalize_glossary,
     normalize_touchstones,
@@ -44,6 +45,28 @@ from .terrain import (
 
 def _present(v) -> bool:
     return v not in (None, "", [], {})
+
+
+def _clean_text_list(values, limit: int, max_len: int) -> List[str]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    out: List[str] = []
+    for value in values[:limit]:
+        cleaned = clean_world_text(value)[:max_len]
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def _clean_label_map(raw) -> Dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for key, value in list(raw.items())[:24]:
+        label = clean_world_text(value)[:12]
+        if label:
+            out[key] = label
+    return out
 
 
 def _field(data: dict, *keys, default=""):
@@ -130,9 +153,10 @@ class WorldManager:
             if self.logger:
                 self.logger.info("世界风格已按规则收敛：剩余问题 %d 条", len(remaining))
 
-        name = str(_field(data, "name", "world_name", "title", default="无名之地"))[:24]
-        era = str(_field(data, "era", "epoch", "age", default="黎明纪"))[:24]
-        summary = str(_field(data, "summary", "overview", "description", default=""))
+        name = clean_world_text(_field(data, "name", "world_name", "title"),
+                                "无名之地")[:24]
+        era = clean_world_text(_field(data, "era", "epoch", "age"), "黎明纪")[:24]
+        summary = clean_world_text(_field(data, "summary", "overview", "description"))
         world_data = {
             "genre": genre_key,
             "premise": style["premise"],
@@ -140,9 +164,12 @@ class WorldManager:
             "touchstones": style["touchstones"],
             "tension": style["tension"],
             "player_hook": style["player_hook"],
-            "cosmology": str(_field(data, "cosmology", "creation", "origin")),
-            "magic_system": str(_field(data, "magic_system", "magic", "magic_rules")),
-            "tech_baseline": str(_field(data, "tech_baseline", "tech", "technology")),
+            "cosmology": clean_world_text(
+                _field(data, "cosmology", "creation", "origin")),
+            "magic_system": clean_world_text(
+                _field(data, "magic_system", "magic", "magic_rules")),
+            "tech_baseline": clean_world_text(
+                _field(data, "tech_baseline", "tech", "technology")),
             # which backend authored this save — mixing backends silently
             # replaces real content with mock content, so we refuse by default
             "backend": getattr(self.llm, "backend_name", "unknown"),
@@ -153,34 +180,42 @@ class WorldManager:
                                "world", name, summary, world_data, None, tick=0)
 
         nation_names = set()
-        for nation in (_field(data, "nations", "countries", "kingdoms", default=[]) or [])[: self.max_nations]:
+        raw_nations = _field(data, "nations", "countries", "kingdoms", default=[])
+        for nation in (raw_nations if isinstance(raw_nations, list) else [])[: self.max_nations]:
             if not isinstance(nation, dict) or not nation.get("name"):
                 continue
-            nation_names.add(str(nation["name"])[:24])
+            nation_name = clean_world_text(nation.get("name"))[:24]
+            if not nation_name:
+                continue
+            nation_names.add(nation_name)
             self.store.upsert_nation(
-                self.world_id, str(nation["name"]),
-                race=str(nation.get("race", ""))[:24],
-                gov=str(nation.get("gov", ""))[:24],
-                tech=str(nation.get("tech", ""))[:24],
-                magic=str(nation.get("magic", ""))[:24],
+                self.world_id, nation_name,
+                race=clean_world_text(nation.get("race", ""))[:24],
+                gov=clean_world_text(nation.get("gov", ""))[:24],
+                tech=clean_world_text(nation.get("tech", ""))[:24],
+                magic=clean_world_text(nation.get("magic", ""))[:24],
                 capital_x=int(nation.get("capital_x", 0) or 0),
                 capital_y=int(nation.get("capital_y", 0) or 0),
-                resources=[str(r)[:16] for r in (nation.get("resources") or [])][:6],
-                summary=str(nation.get("summary", ""))[:200],
+                resources=_clean_text_list(nation.get("resources"), 6, 16),
+                summary=clean_world_text(nation.get("summary", ""))[:200],
             )
         # seed the diplomacy graph; only edges between nations we actually created
-        for rel in (_field(data, "relations", "diplomacy", "nation_relations", default=[]) or [])[:12]:
+        raw_relations = _field(data, "relations", "diplomacy", "nation_relations", default=[])
+        for rel in (raw_relations if isinstance(raw_relations, list) else [])[:12]:
             if not isinstance(rel, dict):
                 continue
-            a = str(_field(rel, "a", "from", "source", default=""))[:24]
-            b = str(_field(rel, "b", "to", "target", default=""))[:24]
+            a = clean_world_text(_field(rel, "a", "from", "source"))[:24]
+            b = clean_world_text(_field(rel, "b", "to", "target"))[:24]
             if a not in nation_names or b not in nation_names or a == b:
                 continue
+            kind = clean_world_text(
+                _field(rel, "kind", "type", "relation"), "中立")[:16] or "中立"
             self.store.upsert_relation(
                 self.world_id, "nation", a, "nation", b,
-                kind=str(_field(rel, "kind", "type", "relation", default="中立"))[:16],
+                kind=kind,
                 value=int(_field(rel, "value", "score", default=0) or 0),
-                note=str(_field(rel, "note", "reason", "desc", default=""))[:160], tick=0,
+                note=clean_world_text(_field(rel, "note", "reason", "desc"))[:160],
+                tick=0,
             )
         self.store.add_event(self.world_id, 0, LOD_WORLD, None, 0, 0, "genesis", "",
                              {"action": "world_created", "name": name, "era": era},
@@ -252,7 +287,7 @@ class WorldManager:
         glossary = dict(data.get("terrain_labels") or {})
         changed = False
         for key, value in list(names.items())[:24]:
-            label = str(value).strip()[:12]
+            label = clean_world_text(value)[:12]
             if not label:
                 continue
             raw = str(key).strip()
@@ -329,7 +364,7 @@ class WorldManager:
 
     # ------------------------------------------------------------------ tick
     def tick(self) -> int:
-        return int(self.store.get_meta("tick", 0) or 0)
+        return int(self.store.get_world_tick(self.world_id))
 
     # -------------------------------------------------------- level generators
     def _gen_region(self, parent: dict, nx: int, ny: int, size: int) -> Tuple[str, str, dict]:
@@ -338,16 +373,17 @@ class WorldManager:
         msgs = prompts.build(self.world_bible(),
                              prompts.region_task(seed, parent.get("name", ""), nx, ny, size, hint))
         data = self.llm.json(msgs, task="region", max_tokens=900, temperature=0.85, default={})
-        name = str(_field(data, "name", "region_name", "title", default=f"无名区域{nx},{ny}"))[:30]
-        summary = str(_field(data, "summary", "overview", default=""))
+        name = clean_world_text(_field(data, "name", "region_name", "title"),
+                                f"无名区域{nx},{ny}")[:30]
+        summary = clean_world_text(_field(data, "summary", "overview", default=""))
         mix = normalize_mix(_field(data, "biome_mix", "biomes", "terrain_mix", default=None))
         norm = {
-            "climate": str(_field(data, "climate", "weather_pattern", default=""))[:40],
+            "climate": clean_world_text(_field(data, "climate", "weather_pattern"))[:40],
             "biome_mix": [[n, w] for n, w in mix],
-            "cultures": [str(c)[:60] for c in (data.get("cultures") or [])][:5],
-            "nations_present": [str(c)[:30] for c in (data.get("nations_present") or [])][:6],
+            "cultures": _clean_text_list(data.get("cultures"), 5, 60),
+            "nations_present": _clean_text_list(data.get("nations_present"), 6, 30),
             "features": self._clean_features(data.get("features"), size),
-            "hazards": [str(h)[:40] for h in (data.get("hazards") or [])][:5],
+            "hazards": _clean_text_list(data.get("hazards"), 5, 40),
         }
         return name, summary, norm
 
@@ -355,21 +391,31 @@ class WorldManager:
         seed = int(self.store.get_world(self.world_id)["seed"])
         msgs = prompts.build(self.world_bible(), prompts.zone_task(seed, parent, nx, ny, size))
         data = self.llm.json(msgs, task="zone", max_tokens=900, temperature=0.8, default={})
-        name = str(_field(data, "name", "zone_name", "title", default=f"无名之地{nx},{ny}"))[:30]
-        summary = str(_field(data, "summary", "overview", default=""))
+        name = clean_world_text(_field(data, "name", "zone_name", "title"),
+                                f"无名之地{nx},{ny}")[:30]
+        summary = clean_world_text(_field(data, "summary", "overview", default=""))
         mix_raw = _field(data, "biome_mix", "biomes", "terrain_mix", default=None)
         if not mix_raw:
             mix_raw = (parent.get("data") or {}).get("biome_mix")
+        seeds = []
+        raw_seeds = data.get("npc_seeds")
+        for s in (raw_seeds if isinstance(raw_seeds, list) else [])[:3]:
+            if not isinstance(s, dict):
+                continue
+            seed_name = clean_world_text(s.get("name"))[:20]
+            if not seed_name:
+                continue
+            seeds.append({
+                "name": seed_name,
+                "race": clean_world_text(s.get("race"))[:16],
+                "role": clean_world_text(s.get("role"))[:20],
+                "personality": clean_world_text(s.get("personality"))[:60],
+            })
         norm = {
             "biome_mix": [[n, w] for n, w in normalize_mix(mix_raw)],
             "features": self._clean_features(data.get("features"), size),
-            "hazards": [str(h)[:40] for h in (data.get("hazards") or [])][:5],
-            "npc_seeds": [{
-                "name": str(s.get("name", ""))[:20],
-                "race": str(s.get("race", ""))[:16],
-                "role": str(s.get("role", ""))[:20],
-                "personality": str(s.get("personality", ""))[:60],
-            } for s in (data.get("npc_seeds") or [])[:3] if isinstance(s, dict)],
+            "hazards": _clean_text_list(data.get("hazards"), 5, 40),
+            "npc_seeds": seeds,
         }
         return name, summary, norm
 
@@ -378,11 +424,13 @@ class WorldManager:
         msgs = prompts.build(self.world_bible(), prompts.chunk_task(seed, parent, nx, ny, size))
         data = self.llm.json(msgs, task="chunk", max_tokens=1100, temperature=0.65, default={})
         # F-16: the model authors the place name; coordinates are a fallback only.
-        name = str(_field(data, "name", "place_name", "chunk_name", "title", default="")).strip()[:8]
+        name = clean_world_text(
+            _field(data, "name", "place_name", "chunk_name", "title"))[:8]
         if not name or name.startswith("地块") or "," in name:
             name = f"地块 {nx},{ny}"
-        summary = str(_field(data, "summary", "overview",
-                             default=f"{parent.get('name','')}的一部分"))
+        parent_name = clean_world_text(parent.get("name", ""))
+        summary = clean_world_text(_field(data, "summary", "overview"),
+                                   f"{parent_name}的一部分")
         patches = _field(data, "patches", "regions", "areas", "tiles_layout", default=None)
         if isinstance(patches, list) and patches:
             rows = self._rows_from_patches(patches, seed, nx, ny, size, parent)
@@ -390,28 +438,56 @@ class WorldManager:
             rows = self._clean_rows(data.get("rows"), seed, nx, ny, size, parent)
         # remember the model's own wording for the terrain codes it used, so the
         # legend can say "s=沙地·硫磺沙脊" instead of an unexplained "s"
-        self.merge_glossary(_field(data, "terrain_names", "glossary", "terrain_labels",
-                                   default=None))
+        self.merge_glossary(_clean_label_map(
+            _field(data, "terrain_names", "glossary", "terrain_labels", default=None)))
+        npcs_out = []
+        raw_npcs = data.get("npcs")
+        for n in (raw_npcs if isinstance(raw_npcs, list) else [])[: self.max_npcs_per_chunk]:
+            if not isinstance(n, dict):
+                continue
+            npcs_out.append({
+                "x": self._clamp_int(n.get("x"), 0, size - 1),
+                "y": self._clamp_int(n.get("y"), 0, size - 1),
+                "name": clean_world_text(n.get("name"), "无名者")[:20] or "无名者",
+                "race": clean_world_text(n.get("race"))[:16],
+                "role": clean_world_text(n.get("role"))[:20],
+                "personality": clean_world_text(n.get("personality"))[:60],
+                "appearance": clean_world_text(
+                    _field(n, "appearance", "look"))[:80],
+                "traits": _clean_text_list(
+                    _field(n, "traits", "disabilities", default=[]), 4, 8),
+            })
+        relations_out = []
+        raw_rels = data.get("relations")
+        for rel in (raw_rels if isinstance(raw_rels, list) else [])[:6]:
+            if not isinstance(rel, dict):
+                continue
+            a = clean_world_text(rel.get("a"))[:20].strip()
+            b = clean_world_text(rel.get("b"))[:20].strip()
+            if not a or not b:
+                continue
+            try:
+                value = max(-5, min(5, int(float(rel.get("value", 0) or 0))))
+            except (TypeError, ValueError, OverflowError):
+                value = 0
+            relations_out.append({
+                "a": a,
+                "b": b,
+                "kind": clean_world_text(rel.get("kind"))[:16] or "同乡",
+                "value": value,
+                "note": clean_world_text(rel.get("note"))[:160],
+            })
         norm = {
             "rows": rows,
-            "weather": str(data.get("weather", ""))[:20] or "晴",
+            "weather": clean_world_text(data.get("weather"), "晴")[:20] or "晴",
             "features": self._clean_features(data.get("features"), size),
             # NB: every field the model produced must be carried through.  This
             # normalisation used to whitelist a few keys and silently dropped
             # `appearance` and `traits`, so blindness/one-eye never reached the
             # database and the NPC could not be held to its own description.
-            "npcs": [{
-                "x": self._clamp_int(n.get("x"), 0, size - 1),
-                "y": self._clamp_int(n.get("y"), 0, size - 1),
-                "name": str(n.get("name", ""))[:20] or "无名者",
-                "race": str(n.get("race", ""))[:16],
-                "role": str(n.get("role", ""))[:20],
-                "personality": str(n.get("personality", ""))[:60],
-                "appearance": str(_field(n, "appearance", "look", default=""))[:80],
-                "traits": [str(t)[:8] for t in
-                           (_field(n, "traits", "disabilities", default=[]) or [])][:4],
-            } for n in (data.get("npcs") or [])[: self.max_npcs_per_chunk] if isinstance(n, dict)],
-            "parent_zone": parent.get("name", ""),
+            "npcs": npcs_out,
+            "relations": relations_out,
+            "parent_zone": parent_name,
         }
         return name, summary, norm
 
@@ -463,19 +539,26 @@ class WorldManager:
         for rel in (data.get("relations") or [])[:6]:
             if not isinstance(rel, dict):
                 continue
-            a = name_map.get(str(rel.get("a", "")).strip(), "")
-            b_raw = str(rel.get("b", "")).strip()
+            a_raw = clean_world_text(rel.get("a")).strip()
+            a = name_map.get(a_raw, "")
+            b_raw = clean_world_text(rel.get("b")).strip()
+            if not b_raw:
+                continue
             b = name_map.get(b_raw, b_raw)
             b_kind = "npc" if b_raw in name_map else "nation"
             if not a or not b:
                 continue
             if b_kind == "nation" and self.store.get_nation(self.world_id, b) is None:
                 continue
+            try:
+                rel_value = max(-5, min(5, int(float(rel.get("value", 0) or 0))))
+            except (TypeError, ValueError, OverflowError):
+                rel_value = 0
             self.store.upsert_relation(
                 self.world_id, "npc", a, b_kind, b,
-                kind=str(rel.get("kind", "中立"))[:16],
-                value=int(rel.get("value", 0) or 0),
-                note=str(rel.get("note", ""))[:160], tick=tick,
+                kind=clean_world_text(rel.get("kind"))[:16] or "同乡",
+                value=rel_value,
+                note=clean_world_text(rel.get("note"))[:160], tick=tick,
             )
             declared += 1
 
@@ -563,9 +646,10 @@ class WorldManager:
                              prompts.tile_task(seed, tile, zone.get("name", ""),
                                                chunk.get("summary", ""), neighbors, objects))
         data = self.llm.json(msgs, task="tile", max_tokens=400, temperature=0.7, default={})
-        name = str(data.get("name") or default_desc(tile["terrain"]))
-        desc = str(data.get("desc") or "")
-        detail = str(data.get("detail") or "")
+        name = clean_world_text(
+            data.get("name"), default_desc(tile["terrain"]))
+        desc = clean_world_text(data.get("desc"))
+        detail = clean_world_text(data.get("detail"))
         data2 = dict(tile.get("data") or {})
         if detail:
             data2["detail"] = detail
@@ -580,13 +664,16 @@ class WorldManager:
     # ----------------------------------------------------------------- helpers
     def _clean_features(self, raw, size: int) -> List[dict]:
         out: List[dict] = []
-        for f in (raw or [])[:6]:
+        if not isinstance(raw, (list, tuple)):
+            return out
+        for f in raw[:6]:
             if not isinstance(f, dict):
                 continue
             out.append({
-                "name": str(_field(f, "name", "title", default="无名之物"))[:30],
+                "name": clean_world_text(_field(f, "name", "title"),
+                                         "无名之物")[:30] or "无名之物",
                 "kind": normalize_kind(str(_field(f, "kind", "type", default="object"))),
-                "desc": str(_field(f, "desc", "description", default=""))[:200],
+                "desc": clean_world_text(_field(f, "desc", "description"))[:200],
                 "x": self._clamp_int(f.get("x"), 0, size - 1) if f.get("x") is not None else None,
                 "y": self._clamp_int(f.get("y"), 0, size - 1) if f.get("y") is not None else None,
             })
@@ -614,7 +701,7 @@ class WorldManager:
             try:
                 x, y = int(p.get("x", 0)), int(p.get("y", 0))
                 w, h = int(p.get("w", 0)), int(p.get("h", 0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if w <= 0 or h <= 0:
                 continue
@@ -719,7 +806,7 @@ class WorldManager:
     def _clamp_int(value, low: int, high: int) -> int:
         try:
             return max(low, min(high, int(value)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return low
 
     def find_spawn(self, near_x: int, near_y: int, max_radius: int = 10) -> Tuple[int, int]:

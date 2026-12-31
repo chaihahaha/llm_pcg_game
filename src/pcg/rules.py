@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .sandbox import SandboxError, compile_hook, exec_patch, validate_code
+from .sandbox import SandboxError, compile_hook, exec_patch, guard_callable, validate_code
 
 HOOKS = ("can_enter", "on_enter", "damage", "speech", "move_cost", "evolve_bias", "sim_npc")
 
@@ -256,7 +256,7 @@ class RuntimeRules:
 
     def _tick(self) -> int:
         try:
-            return int(self.store.get_meta("tick", 0) or 0)
+            return int(self.store.get_world_tick(self.world_id))
         except Exception:  # noqa: BLE001
             return 0
 
@@ -275,7 +275,12 @@ class RuntimeRules:
                 self.logger.error(msg)
             return False, msg
         except Exception as exc:  # noqa: BLE001 - a patch bug must not kill the game
-            msg = f"代码补丁运行出错：{exc}"
+            # A deterministic patch that raises will raise on every load; disable
+            # it once instead of re-running broken code every time the save opens.
+            if row.get("id") is not None:
+                self.store.disable_patch(int(row["id"]))
+            self.store.commit()
+            msg = f"代码补丁运行出错并已停用：{exc}"
             self.code_errors.append(msg)
             if self.logger:
                 self.logger.error(msg)
@@ -323,7 +328,7 @@ class RuntimeRules:
         """In-memory hook registration (used by code patches; re-created on load)."""
         if hook not in HOOKS or not callable(fn):
             return False
-        self.hooks[hook] = fn
+        self.hooks[hook] = guard_callable(fn)
         return True
 
     # --------------------------------------------------------------- queries
@@ -368,7 +373,7 @@ class RuntimeRules:
         if bounds:
             try:
                 num = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return False, f"{key} 需要数值"
             lo, hi = bounds
             if not (lo <= num <= hi):

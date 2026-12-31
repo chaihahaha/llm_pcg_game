@@ -27,6 +27,9 @@ from .world import LOD_CHUNK, WorldManager
 
 _DIRS = ["w", "a", "s", "d", "n", "e", "s", "w"]
 
+# a single terminal line never needs more than this; keeps prompts/outputs sane
+MAX_COMMAND_CHARS = 1000
+
 # commands that make sense while unconscious
 _PASSIVE_COMMANDS = {"look", "l", "stats", "journal", "story", "world", "help", "h", "?",
                      "rules", "patches", "laws", "actions", "acts", "inspect", "i", "x",
@@ -68,7 +71,7 @@ class Game:
                   genre: Optional[str] = None) -> Dict[str, Any]:
         world = self.wm.create(seed=seed, hint=hint, genre=genre)
         self.world_id = self.wm.world_id
-        self.store.set_meta("tick", 0)
+        self.store.set_world_tick(self.world_id, 0)
         sx = int(cfg_get(self.cfg, "world.start_x", 8))
         sy = int(cfg_get(self.cfg, "world.start_y", 8))
         self.wm.ensure_area(sx - 2, sy - 2, sx + 2, sy + 2)
@@ -188,7 +191,7 @@ class Game:
 
     # ------------------------------------------------------------------- tick
     def tick(self) -> int:
-        return int(self.store.get_meta("tick", 0) or 0)
+        return int(self.store.get_world_tick(self.world_id))
 
     def weather(self) -> str:
         if not self.player:
@@ -211,6 +214,9 @@ class Game:
         # terminal input can carry lone surrogates (see tokens.sanitize_text);
         # clean at the single entry point so nothing downstream has to care
         line = sanitize_text(line or "").strip()
+        if len(line) > MAX_COMMAND_CHARS:
+            print(f"（输入过长，已截断到 {MAX_COMMAND_CHARS} 字）")
+            line = line[:MAX_COMMAND_CHARS].strip()
         if not line:
             return True
         parts = line.split()
@@ -427,11 +433,11 @@ class Game:
         try:
             if hooked is not None:
                 return max(0, min(48, int(hooked)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
         try:
             return max(0, min(48, int(self.rules.get("move_cost_hours", 1))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 1
 
     def _apply_on_enter(self) -> None:
@@ -479,6 +485,18 @@ class Game:
                 return
         else:
             x, y = self.player.x, self.player.y
+        # Inspecting a never-generated chunk far away used to materialize three
+        # whole chunks (and store 768 tiles + 9 nodes) per command — arbitrary
+        # coordinates could grow the save file without bound.  Only allow new
+        # materialization within a generous local radius; already-generated
+        # chunks remain inspectable from anywhere.
+        cs = max(1, int(self.wm.chunk_size))
+        cx, cy = (x // cs) * cs, (y // cs) * cs
+        if self.store.get_node(self.world_id, LOD_CHUNK, cx, cy) is None:
+            limit = max(32, int(self.view_size) * 2)
+            if abs(x - self.player.x) > limit or abs(y - self.player.y) > limit:
+                print("那里太远，你看不清；先走近或探索到那里。")
+                return
         print(render.render_tile_info(self.wm, x, y))
 
     def _do_talk(self, rest: str) -> None:

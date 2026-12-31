@@ -136,7 +136,7 @@ class TestEvolution(unittest.TestCase):
 
     def test_advance_moves_clock_and_records_events(self):
         events = self.engine.advance(1, 8, 8)
-        self.assertEqual(self.store.get_meta("tick"), 1)
+        self.assertEqual(self.store.get_world_tick(self.wm.world_id), 1)
         # chunk schedule is 6h, so nothing at hour 1
         self.assertEqual(events, [])
 
@@ -152,7 +152,7 @@ class TestEvolution(unittest.TestCase):
     def test_due_scopes_are_coarse_to_fine(self):
         # force every LOD overdue
         self.engine.advance(1, 8, 8)
-        tick = self.store.get_meta("tick") + 5000
+        tick = self.store.get_world_tick(self.wm.world_id) + 5000
         plan = self.engine._plan(tick, 8, 8)
         self.assertTrue(plan)
         lods = [lod for lod, _, _, _ in plan]
@@ -325,20 +325,28 @@ class TestContinuity(unittest.TestCase):
         self.assertIn("沃克小队", text, "long-term scope history must reach the prompt")
 
     def test_new_object_replaces_a_remnant_instead_of_stacking(self):
+        from pcg.terrain import is_solid
+
         self.wm.ensure_node(LOD_CHUNK, 0, 0)
         node = self.store.get_node(self.wm.world_id, LOD_CHUNK, 0, 0)
-        oid = self.store.add_object(self.wm.world_id, 4, 4, "ruin", "倒塌的哨塔", "残破。")
+        # pick an empty passable cell (mock chunks spawn NPCs deterministically)
+        tile = next(t for t in self.store.list_tiles(self.wm.world_id, 0, 0, 15, 15)
+                    if not is_solid(t["terrain"])
+                    and not self.store.npcs_at(self.wm.world_id, t["x"], t["y"])
+                    and not self.store.objects_at(self.wm.world_id, t["x"], t["y"]))
+        tx, ty = tile["x"], tile["y"]
+        oid = self.store.add_object(self.wm.world_id, tx, ty, "ruin", "倒塌的哨塔", "残破。")
         self.store.destroy_object(oid, tick=3, desc="只剩基座。")
-        self.assertEqual(len(self.store.objects_at(self.wm.world_id, 4, 4)), 0)
+        self.assertEqual(len(self.store.objects_at(self.wm.world_id, tx, ty)), 0)
 
         self.engine._apply(3, node, 20, {"changes": [
-            {"type": "new_object", "x": 4, "y": 4, "kind": "building",
+            {"type": "new_object", "x": tx, "y": ty, "kind": "building",
              "name": "新建哨塔", "desc": "在旧基座上重建。"}]})
-        rows = self.store.objects_at(self.wm.world_id, 4, 4)
+        rows = self.store.objects_at(self.wm.world_id, tx, ty)
         self.assertEqual(len(rows), 1, "a new object must not stack on a remnant")
         self.assertEqual(rows[0]["id"], oid, "the row (and its history) should be reused")
         self.assertEqual(rows[0]["alive"], 1)
-        self.assertEqual((rows[0]["x"], rows[0]["y"]), (4, 4))
+        self.assertEqual((rows[0]["x"], rows[0]["y"]), (tx, ty))
         self.assertNotIn("destroyed", rows[0]["state"])
 
     def test_npc_spawn_never_lands_in_impassable_terrain(self):
@@ -369,12 +377,15 @@ class TestContinuity(unittest.TestCase):
         npc = self.store.get_npc(npc["id"])
         self.assertFalse(self.engine._npc_can_enter(npc, 9, 8),
                          "an NPC must not walk through a forest the player cannot enter")
-        # ...but a stranded NPC may always step out
+        # ...but a stranded NPC may step out onto a legal neighbouring tile
         self.store.upsert_tile(self.wm.world_id, 8, 8, "forest", biome="forest")
+        self.store.upsert_tile(self.wm.world_id, 9, 7, "grass", biome="grass")
         self.store.commit()
         stranded = self.store.get_npc(npc["id"])
-        self.assertTrue(self.engine._npc_can_enter(stranded, 9, 8),
+        self.assertTrue(self.engine._npc_can_enter(stranded, 9, 7),
                         "an NPC stuck inside impassable terrain must be able to leave")
+        self.assertFalse(self.engine._npc_can_enter(stranded, 9, 8),
+                         "solid -> solid movement must stay forbidden")
         self.assertTrue(all(is_solid(t["terrain"]) for t in
                             [self.store.get_tile(self.wm.world_id, 8, 8)]))
 
@@ -408,8 +419,10 @@ class TestContinuity(unittest.TestCase):
         oid = self.store.add_object(self.wm.world_id, 5, 5, "rock", "巨岩", "一块巨岩。")
         self.store.destroy_object(oid, tick=48)
         row = self.store.get_object(oid)
-        # no authored wording is stored; the model re-describes the ruin
-        self.assertEqual(row["kind"], "ruin")
+        # destruction flips alive/hp but keeps identity (original kind) and
+        # leaves a non-empty remnant description even without model wording
+        self.assertEqual(row["kind"], "rock")
+        self.assertIn("残迹", row["desc"])
         self.assertTrue(row["state"].get("destroyed"))
         self.assertEqual(row["state"].get("was_name"), "巨岩")
 
@@ -435,6 +448,53 @@ class TestContinuity(unittest.TestCase):
             rels = self.store.relations_for(self.wm.world_id, "npc", name)
             self.assertTrue(rels, f"{name} should see the edge")
             self.assertEqual(rels[0]["other_name"], "乙" if name == "甲" else "甲")
+
+    def test_chunk_relations_survive_normalisation_and_materialise(self):
+        """The chunk prompt asks for NPC relations; they must reach the DB."""
+        from pcg.tokens import english_words
+
+        self.wm.ensure_node(LOD_ZONE, 64, 64)
+
+        class FakeLLM:
+            def json(self, msgs, **kw):
+                return {
+                    "name": "落雁渡",
+                    "summary": "渡口与盐仓相邻，来往客商在此歇脚。",
+                    "weather": "晴",
+                    "patches": [{"terrain": "grass", "x": 0, "y": 0, "w": 16, "h": 16}],
+                    "npcs": [
+                        {"x": 2, "y": 2, "name": "甲", "race": "乡民", "role": "船夫",
+                         "personality": "沉稳", "appearance": "短须", "traits": []},
+                        {"x": 5, "y": 5, "name": "乙", "race": "乡民", "role": "盐工",
+                         "personality": "爽朗", "appearance": "赤脚", "traits": []},
+                    ],
+                    "relations": [
+                        {"a": "甲", "b": "乙", "kind": "同乡 could", "value": 99,
+                         "note": "一同撑船 more 多年"},
+                        {"a": "甲", "b": "", "kind": "盟友", "value": 1,
+                         "note": "无效边"},
+                    ],
+                }
+
+        orig = self.wm.llm
+        self.wm.llm = FakeLLM()
+        try:
+            chunk = self.wm.ensure_node(LOD_CHUNK, 64, 64)
+        finally:
+            self.wm.llm = orig
+        stored = (chunk.get("data") or {}).get("relations") or []
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["a"], "甲")
+        self.assertEqual(stored[0]["b"], "乙")
+        self.assertEqual(stored[0]["value"], 5)
+        rels = self.store.relations_for(self.wm.world_id, "npc", "甲")
+        edge = [r for r in rels if r["other_name"] == "乙"]
+        self.assertEqual(len(edge), 1, "declared chunk relation must be persisted")
+        self.assertEqual(edge[0]["kind"], "同乡")
+        self.assertIn("一同撑船", edge[0]["note"])
+        self.assertNotIn("more", edge[0]["note"])
+        self.assertEqual(english_words(edge[0]["kind"]), [])
+        self.assertEqual(english_words(edge[0]["note"]), [])
 
 
 class TestGameREPL(unittest.TestCase):

@@ -26,6 +26,7 @@ fantasy colour from the model rather than its arithmetic.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional
 
 from .rng import hash_unit
@@ -130,6 +131,48 @@ def condition_label(cond: Any) -> str:
     return COND_LABELS.get(raw, raw)
 
 
+def _safe_float(value: Any, fallback: float) -> float:
+    if isinstance(value, bool):
+        return fallback
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    return num if math.isfinite(num) else fallback
+
+
+def _safe_int(value: Any, fallback: int) -> int:
+    if isinstance(value, bool):
+        return fallback
+    try:
+        num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    return num
+
+
+def _sanitize_sim(raw: Any) -> Dict[str, Any]:
+    state = dict(DEFAULT_SIM)
+    state["warned"] = []
+    if isinstance(raw, dict):
+        state.update(raw)
+    for field in FIELDS:
+        state[field] = _safe_float(state.get(field), float(DEFAULT_SIM[field]))
+    for field in ("meal_tick", "mood_override_tick", "starving_since"):
+        state[field] = _safe_int(state.get(field), int(DEFAULT_SIM[field]))
+    for field in ("mood_override", "goal", "condition"):
+        val = state.get(field)
+        state[field] = "" if val is None else str(val)
+    warned = state.get("warned")
+    if isinstance(warned, (list, tuple, set)):
+        state["warned"] = [str(w) for w in warned]
+    elif isinstance(warned, str) and warned:
+        state["warned"] = [warned]
+    else:
+        state["warned"] = []
+    return state
+
+
 def sim_state(npc: Dict[str, Any]) -> Dict[str, Any]:
     """This NPC's needs — seeded per individual the first time we see it.
 
@@ -137,25 +180,25 @@ def sim_state(npc: Dict[str, Any]) -> Dict[str, Any]:
     brand new NPC gets a deterministic temperament derived from its id.  The
     LLM can still override any of it, and once stored the value is authoritative.
     """
-    stored = (npc.get("state") or {}).get("sim")
-    if stored:
-        state = dict(DEFAULT_SIM)
-        state.update(stored)
-        state["warned"] = list(state.get("warned") or [])
-        return state
-    key = npc.get("id") or npc.get("name") or 0
+    data = npc.get("state") if isinstance(npc, dict) else None
+    stored = data.get("sim") if isinstance(data, dict) else None
+    if isinstance(stored, dict) and stored:
+        return _sanitize_sim(stored)
+    key = npc.get("id") or npc.get("name") or 0 if isinstance(npc, dict) else 0
     return {
         **DEFAULT_SIM,
         "hunger": round(4.0 + hash_unit("sim", key, "hunger") * 55.0, 1),
         "fatigue": round(4.0 + hash_unit("sim", key, "fatigue") * 55.0, 1),
         "anger": round(hash_unit("sim", key, "anger") * 30.0, 1),
         "morale": round(30.0 + hash_unit("sim", key, "morale") * 55.0, 1),
+        "warned": [],
     }
 
 
 def derive_mood(state: Dict[str, Any], hp: int, hp_max: int, tick: int,
                 override_hours: int = 12) -> str:
     """Mood is *computed* from needs, so it is consistent and free."""
+    state = _sanitize_sim(state)
     if state.get("mood_override") and tick - int(state.get("mood_override_tick", -10 ** 9)) \
             < override_hours:
         return str(state["mood_override"])
@@ -301,6 +344,9 @@ class Simulator:
             if not npc.get("hostile"):
                 patch["hostile"] = 1
                 state["condition"] = COND_ENRAGED
+                # grudge_tick starts the hostility cooldown clock; without it
+                # a freshly enraged NPC could calm down immediately
+                state["grudge_tick"] = tick
                 out.append(self._fact(tick, npc, "conflict", "turned_hostile", cause="anger"))
 
         # --- hostility cools down: anger decays, and an NPC that has calmed
@@ -347,7 +393,7 @@ class Simulator:
     def _num(value: Any) -> float:
         try:
             return float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0.0
 
     @classmethod
@@ -571,7 +617,10 @@ class Simulator:
     def _step_objects(self, tick: int, hours: int) -> None:
         burnout = float(self.rules.get("fire_burnout_hours", 48.0))
         spoil = float(self.rules.get("food_spoil_hours", 72.0))
-        for obj in self.store.list_objects(self.world_id, limit=400):
+        # Only fires/food can decay; query exactly those instead of taking the
+        # first N objects (with >N items, later fires/food never rotted).
+        kinds = sorted(set(FIRE_KINDS) | set(SPOIL_KINDS))
+        for obj in self.store.list_objects(self.world_id, limit=None, kinds=kinds):
             # NB: created_tick may legitimately be 0 — `or tick` would silently
             # turn "created at the start of the world" into "created just now"
             created = obj.get("created_tick")
@@ -593,7 +642,7 @@ class Simulator:
         if per_week <= 0:
             return
         week = 24 * 7
-        for rel in self.store.list_relations(self.world_id, limit=200):
+        for rel in self.store.list_relations(self.world_id, limit=None, nonzero_only=True):
             value = int(rel["value"])
             if value == 0:
                 continue

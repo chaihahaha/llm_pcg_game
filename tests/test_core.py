@@ -48,6 +48,16 @@ class TestSanitize(unittest.TestCase):
         self.assertIn("巴洛", clean)
         clean.encode("utf-8")          # must not raise
 
+    def test_replaces_non_escape_lone_surrogates(self):
+        # U+D800 is outside surrogateescape's DC80..DCFF range and used to
+        # raise UnicodeEncodeError inside sanitize_text itself
+        dirty = "talk 巴洛 \ud800 你好\udfff"
+        clean = sanitize_text(dirty)
+        self.assertNotIn("\ud800", clean)
+        self.assertNotIn("\udfff", clean)
+        self.assertIn("巴洛", clean)
+        clean.encode("utf-8")
+
     def test_clean_text_is_untouched(self):
         self.assertEqual(sanitize_text("你好 world"), "你好 world")
         self.assertEqual(sanitize_text(""), "")

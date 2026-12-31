@@ -156,7 +156,7 @@ def normalize_mix(raw, fallback: List[Tuple[str, float]] | None = None) -> List[
         canon = normalize(str(name))
         try:
             w = float(weight)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             w = 0.0
         if w > 0:
             out.append((canon, w))

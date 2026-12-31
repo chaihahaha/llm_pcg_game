@@ -17,7 +17,9 @@ from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import prompts
+from .genres import normalize_glossary
 from .rules import DEFAULTS
+from .tokens import english_words as _english_words
 from .sim import (
     COND_LABELS,
     condition_label,
@@ -31,8 +33,6 @@ from .world import _OBJ_SOLID
 
 SEVERITIES = ("high", "medium", "low")
 _SEV_RANK = {"low": 0, "medium": 1, "high": 2}
-_LATIN_RE = re.compile(r"[A-Za-z]{3,}")
-_LATIN_ALLOW = {"npc", "llm", "hp", "lod", "id", "xp", "mp", "ui", "pcg", "api"}
 _DAY_RE = re.compile(r"第\s*(\d+)\s*天")
 _REWRITE_CUES = ("再次", "又一次", "又重新", "又变得", "又恢复", "又出现", "此前", "之前曾", "重新", "恢复")
 _SIM_ACTIONS = {"collapsed", "recovered", "demoralized", "ate", "foraged",
@@ -48,7 +48,7 @@ def _loads(raw: Any, default: Any) -> Any:
         return default
     try:
         return json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -254,14 +254,6 @@ def _finding(category: str, severity: str, check: str, where: str, issue: str,
         "evidence": evidence,
         "source": source,
     }
-
-
-def _english_words(text: str) -> List[str]:
-    hits = []
-    for word in _LATIN_RE.findall(str(text or "")):
-        if word.lower() not in _LATIN_ALLOW:
-            hits.append(word)
-    return hits
 
 
 def _baseline_present(desc: str, state: Dict[str, Any]) -> bool:
@@ -476,6 +468,9 @@ def audit_deterministic(game) -> List[dict]:
     player_names = {str(player.get("name") or "旅人"), "旅人", "玩家", "你"}
     node_names = {r["name"] for r in store.conn.execute(
         "SELECT name FROM nodes WHERE world_id=? AND name<>''", (wid,)).fetchall()}
+    world_row = store.get_world(wid) or {}
+    glossary = normalize_glossary((world_row.get("data") or {}).get("glossary"))
+    place_names = {term for term in glossary if len(term) >= 2}
     for r in data["relations"]:
         for kind, name in ((r.get("a_kind"), r.get("a_name")),
                            (r.get("b_kind"), r.get("b_name"))):
@@ -489,7 +484,7 @@ def audit_deterministic(game) -> List[dict]:
                     f"#{r['id']} {r.get('a_name')} --{r.get('kind')}--> {r.get('b_name')}")
     npc_ids = {n.get("id") for n in npcs}
     known_about = npc_names | nation_names | object_names | player_names | node_names | \
-        {s.get("title", "") for s in data["stories"]}
+        place_names | {s.get("title", "") for s in data["stories"]}
     ghost_about = 0
     for m in data["memory"]:
         if m.get("npc_id") not in npc_ids:
@@ -517,7 +512,7 @@ def audit_deterministic(game) -> List[dict]:
             if not name:
                 continue
             ok = name in (npc_names | nation_names | object_names | node_names |
-                          {s.get("title", "")})
+                          place_names | {s.get("title", "")})
             if kind == "npc":
                 ok = name in npc_names
             elif kind == "nation":
@@ -556,11 +551,93 @@ def audit_deterministic(game) -> List[dict]:
         scan(f"npc#{n['id']}", "名字", n.get("name"))
     for e in data["events"][-600:]:
         scan(f"event#{e['id']}", "事件记述", e.get("summary"))
+        ed = e.get("data") or {}
+        for key in ("reason", "note"):
+            if isinstance(ed.get(key), str) and ed.get(key):
+                scan(f"event#{e['id']}", f"事件理由({key})", ed.get(key))
     for s in data["stories"][-50:]:
         scan(f"story#{s['id']}", "任务标题", s.get("title"))
         scan(f"story#{s['id']}", "任务概要", s.get("summary"))
+        sd = s.get("data") or {}
+        for key, label in (("objective", "任务目标"), ("stakes", "任务利害"),
+                           ("hint", "任务提示")):
+            if isinstance(sd.get(key), str) and sd.get(key):
+                scan(f"story#{s['id']}", label, sd.get(key))
     for r in data["relations"][:300]:
         scan(f"relation#{r['id']}", "关系备注", r.get("note"))
+    for m in data["memory"][:1200]:
+        mem_text = str(m.get("text") or "")
+        # engine-authored memories are structured facts (action=...), not prose
+        if not mem_text.startswith("action="):
+            scan(f"memory#{m['id']}", "记忆内容", mem_text)
+        mem_about = str(m.get("about") or "")
+        if mem_about and mem_about != str(player.get("name") or ""):
+            scan(f"memory#{m['id']}", "记忆对象", mem_about)
+    world_row = store.get_world(wid) or {}
+    wd = world_row.get("data") or {}
+    scan("world", "世界名", world_row.get("name"))
+    scan("world", "纪元", world_row.get("era"))
+    scan("world", "世界概要", world_row.get("summary"))
+    for key, label in (("premise", "世界前提"), ("tension", "世界张力"),
+                       ("player_hook", "玩家钩子"), ("cosmology", "宇宙观"),
+                       ("magic_system", "魔法体系"), ("tech_baseline", "技术基线"),
+                       ("summary", "世界概要")):
+        if isinstance(wd.get(key), str) and wd.get(key):
+            scan("world", label, wd.get(key))
+    glossary = wd.get("glossary")
+    if isinstance(glossary, dict):
+        for term, meaning in list(glossary.items())[:80]:
+            scan("world", "专名", term)
+            scan("world", "专名释义", meaning)
+    touchstones = wd.get("touchstones")
+    if isinstance(touchstones, (list, tuple)):
+        for i, item in enumerate(touchstones[:30]):
+            scan("world", f"熟悉锚点[{i}]", item)
+    for n in nations[:100]:
+        where = f"nation#{n['id']}"
+        scan(where, "国名", n.get("name"))
+        for key, label in (("race", "主要民族"), ("gov", "政体"),
+                           ("tech", "技术水平"), ("magic", "魔法体系"),
+                           ("summary", "国家概要")):
+            if isinstance(n.get(key), str) and n.get(key):
+                scan(where, label, n.get(key))
+        res = n.get("resources")
+        if isinstance(res, (list, tuple)):
+            for i, item in enumerate(res[:12]):
+                scan(where, f"物产[{i}]", item)
+    try:
+        node_rows = [dict(r) for r in store.conn.execute(
+            "SELECT id, lod, name, summary, data_json FROM nodes WHERE world_id=?",
+            (wid,)).fetchall()]
+    except Exception:  # noqa: BLE001
+        node_rows = []
+    for nd in node_rows[:600]:
+        where = f"node#{nd['id']}(lod{nd['lod']})"
+        scan(where, "节点名", nd.get("name"))
+        scan(where, "节点概要", nd.get("summary"))
+        ndata = _loads(nd.get("data_json"), {})
+        if not isinstance(ndata, dict):
+            continue
+        for key in ("hazards", "cultures", "nations_present", "resources"):
+            vals = ndata.get(key)
+            if isinstance(vals, (list, tuple)):
+                for i, item in enumerate(vals[:8]):
+                    if isinstance(item, str):
+                        scan(where, f"{key}[{i}]", item)
+        feats = ndata.get("features")
+        if isinstance(feats, (list, tuple)):
+            for i, ft in enumerate(feats[:8]):
+                if isinstance(ft, dict):
+                    scan(where, f"地貌特征[{i}].name", ft.get("name"))
+                    scan(where, f"地貌特征[{i}].desc", ft.get("desc"))
+    try:
+        talk_rows = [dict(r) for r in store.conn.execute(
+            "SELECT tick, content FROM dialogue WHERE world_id=? AND role='npc' "
+            "ORDER BY id DESC LIMIT 200", (wid,)).fetchall()]
+    except Exception:  # noqa: BLE001
+        talk_rows = []
+    for i, row in enumerate(talk_rows):
+        scan(f"dialogue#{i}", "NPC 台词", row.get("content"))
 
     return out
 
@@ -585,15 +662,14 @@ def build_archive_material(game, max_objects: int = 50, max_events: int = 80) ->
                      f"{mood_label(n.get('mood')) or n.get('mood', '')}，HP {n.get('hp')}/"
                      f"{n.get('hp_max')}）状态：{n.get('status', '')[:40]}")
         for m in store.npc_memories(n["id"], limit=5):
-            parts.append(f"    · [{m.get('kind')}] {(m.get('text') or '')[:70]}")
+            parts.append(f"    · [{m.get('kind')}] "
+                         f"{prompts.engine_memory_to_chinese(str(m.get('text') or ''))[:70]}")
     parts.append("\n## 事件流水（按时间）")
     for e in sorted(store.recent_events(wid, limit=max_events), key=lambda x: x["tick"]):
         lod = {0: "世界", 1: "区域", 2: "子区域", 3: "地块"}.get(e.get("lod"), "?")
         body = (e.get("summary") or "").strip()
         if not body:
-            d = e.get("data") or {}
-            body = f"(未叙述的引擎事实) {d.get('action', e.get('kind', ''))} " \
-                   f"{d.get('actor', '')} {d.get('cause', '')}"
+            body = re.sub(r"^第\d+天\d{2}时\s*", "", prompts.fact_to_chinese(e))
         parts.append(f"- 第{int(e.get('tick', 0)) // 24 + 1}天[{lod}] {body[:90]}")
     parts.append("\n## 关系图")
     for r in store.list_relations(wid, limit=60):

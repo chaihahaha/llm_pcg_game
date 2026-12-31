@@ -298,6 +298,98 @@ class TestStyleValidation(unittest.TestCase):
         self.assertIn("国名重复使用字根「北」", joined)
         self.assertEqual(validate_world_style({}, preset), ["世界输出为空或不是 JSON 对象"])
 
+    def test_validate_reports_english_leaks_in_prose_fields(self):
+        preset = get_genre("frontier")
+        base = {
+            "name": "青石界",
+            "premise": "盐道上商旅往来，边镇靠井水与牧业过活。",
+            "glossary": {"脚夫": "替人挑货的短工"},
+            "touchstones": ["秋收", "驿道", "灶台"],
+            "tension": "盐税与收成争执不下。",
+            "player_hook": "你路过此地，想找一份活计。",
+            "nations": [{"name": "北岸国", "race": "人族", "summary": "靠渡口过活"},
+                        {"name": "南坡国", "race": "乡民", "summary": "靠山田过活"}],
+            "relations": [{"a": "北岸国", "b": "南坡国", "kind": "互市",
+                           "note": "两国互市多年"}],
+        }
+        self.assertEqual(validate_world_style(base, preset), [])
+        bad = copy.deepcopy(base)
+        bad["premise"] = "盐道 Border 上商旅往来。"
+        bad["relations"][0]["note"] = "两国互市 could 多年"
+        bad["nations"][0]["summary"] = "靠渡口 more 过活"
+        joined = "；".join(validate_world_style(bad, preset))
+        self.assertIn("夹带英文", joined)
+        self.assertIn("Border", joined)
+        clean = sanitize_world_style(bad, preset)
+        self.assertNotIn("Border", clean["premise"])
+        self.assertTrue(clean["premise"])
+        # a premise that becomes empty after stripping falls back
+        only_en = sanitize_world_style(
+            {"premise": "Border only", "tension": "more", "player_hook": "could",
+             "glossary": {"脚夫": "worker"}, "touchstones": ["Border"]}, preset)
+        self.assertEqual(only_en["premise"], preset["fallback_premise"])
+        self.assertTrue(only_en["glossary"])
+        self.assertTrue(only_en["touchstones"])
+
+    def test_worldgen_retries_on_english_leak_and_persisted_fields_are_clean(self):
+        game = make_game("englishretry")
+        self.addCleanup(game.close)
+        good = mock_world("frontier", 9)
+        bad = copy.deepcopy(good)
+        bad["premise"] = "Border 盐道上商旅往来。"
+        bad["nations"][0]["summary"] = "靠渡口 more 过活"
+        bad["relations"] = [{"a": bad["nations"][0]["name"],
+                             "b": bad["nations"][1]["name"],
+                             "kind": "互市", "note": "两国互市 could 多年"}]
+        seen = []
+
+        def fake_json(messages, **kwargs):
+            seen.append(copy.deepcopy(messages))
+            return copy.deepcopy(bad if len(seen) == 1 else good)
+
+        with mock.patch.object(game.llm, "json", side_effect=fake_json):
+            row = game.wm.create(seed=9, genre="frontier")
+        self.assertEqual(len(seen), 2)
+        second_prompt = "\n".join(str(m.get("content", "")) for m in seen[1])
+        self.assertIn("夹带英文", second_prompt)
+        self.assertEqual(row["data"]["premise"], good["premise"])
+        for n in game.store.list_nations(game.world_id):
+            for field in ("name", "race", "gov", "tech", "magic", "summary"):
+                self.assertNotIn("more", str(n.get(field) or ""))
+            for res in n.get("resources") or []:
+                self.assertNotIn("more", str(res))
+        # even if the model leaks English again after retry, persisted text is clean
+        bad2 = copy.deepcopy(good)
+        bad2["name"] = "Border 界"
+        bad2["era"] = "more 纪"
+        bad2["summary"] = "could 世界"
+        bad2["premise"] = "Border 盐道上商旅往来。"
+        bad2["glossary"] = {"脚夫": "more 挑货短工"}
+        bad2["nations"] = [{"name": "北岸 Border 国", "race": "人族 more",
+                            "summary": "could 过活", "resources": ["Border 盐"]}]
+        bad2["relations"] = []
+        seen2 = []
+
+        def fake_json2(messages, **kwargs):
+            seen2.append(copy.deepcopy(messages))
+            return copy.deepcopy(bad2)
+
+        with mock.patch.object(game.llm, "json", side_effect=fake_json2):
+            row2 = game.wm.create(seed=10, genre="frontier")
+        self.assertEqual(len(seen2), 2)
+        self.assertNotIn("Border", row2["name"])
+        self.assertNotIn("more", row2["era"])
+        self.assertNotIn("could", row2["summary"])
+        self.assertNotIn("Border", row2["data"]["premise"])
+        from pcg.tokens import english_words
+        for term, meaning in row2["data"]["glossary"].items():
+            self.assertEqual(english_words(term + meaning), [])
+        for n in game.store.list_nations(game.world_id):
+            for field in ("name", "race", "summary"):
+                self.assertEqual(english_words(str(n.get(field) or "")), [])
+            for res in n.get("resources") or []:
+                self.assertEqual(english_words(str(res)), [])
+
     def test_sanitize_bounds_and_fills(self):
         preset = get_genre("folklore")
         dirty = {
