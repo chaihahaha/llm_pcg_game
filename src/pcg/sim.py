@@ -301,6 +301,7 @@ class Simulator:
         state["hunger"] = max(0.0, min(100.0, float(state["hunger"])))
         fatigue = state["fatigue"]
         patch: Dict[str, Any] = {}
+        status_text = ""
 
         # --- sleep transitions: one `collapsed` per episode, one `recovered`
         final_sleeping = bool(end_sleeping)
@@ -313,10 +314,12 @@ class Simulator:
         if alive:
             if final_sleeping and not start_sleeping:
                 state["condition"] = COND_SLEEPING
+                status_text = "力竭昏倒，昏睡不醒"
                 out.append(self._fact(tick, npc, "sim", "collapsed", cause="fatigue"))
             elif start_sleeping and not final_sleeping:
                 if state.get("condition") == COND_SLEEPING:
                     state["condition"] = ""
+                status_text = "从昏睡中苏醒，身体虚弱"
                 out.append(self._fact(tick, npc, "sim", "recovered", cause="rest"))
             elif not final_sleeping and state.get("condition") == COND_SLEEPING:
                 state["condition"] = ""
@@ -384,6 +387,9 @@ class Simulator:
             state["condition"] = state.get("condition", "")
         new_state = dict(npc.get("state") or {})
         new_state["sim"] = state
+        if status_text:
+            patch["status"] = status_text
+            new_state["last"] = status_text
         patch["state"] = new_state
         if patch:
             self.store.update_npc(npc["id"], **patch)

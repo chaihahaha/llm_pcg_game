@@ -8,6 +8,7 @@ the validator below enforces the glossary budget and retries once with reasons.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from .rng import hash_int
@@ -253,6 +254,68 @@ def duplicate_nation_roots(data: Dict[str, Any]) -> List[str]:
         if len(ns) >= 2:
             reasons.append(f"国名重复使用字根「{ch}」（{'、'.join(sorted(ns))}）")
     return reasons
+
+
+_PLAYER_REF_WORDS = ("你", "您", "玩家", "旅人")
+_HANDOVER_RECIPIENT_VERBS = (
+    "交给", "递给", "送给", "塞给", "赠给", "转交", "交付", "给予",
+    "递到", "交到", "塞到", "放进", "放入", "塞进", "揣进", "收进", "塞入",
+)
+_HANDOVER_BARE_RE = re.compile(
+    r"(?:递|塞)(?:了)?(?:过来|来)|(?:递|塞)到(?:跟前|面前|手边|手里)|拿着[，,、]"
+)
+# "给你指条路 / 给你说个事" are speech, not a physical hand-over.
+_GIVE_REF_EXCLUDE = (
+    "指", "说", "讲", "看", "带", "领", "介", "提", "出", "打", "支", "留",
+    "腾", "帮", "做", "当", "报", "通", "念", "读", "听", "闻", "瞧", "瞅",
+    "想", "算", "聊", "谈", "问", "答", "回", "应", "解", "推", "警", "保",
+    "承", "许", "时间", "机会", "主意", "建议", "路", "话", "消息", "线索",
+    "提示", "法子", "办法", "教训", "颜色看", "明白", "信", "方便", "交代",
+    "说法", "忠告",
+)
+
+
+def _player_ref_pattern(player_name: str = "") -> str:
+    names = list(_PLAYER_REF_WORDS)
+    if player_name and player_name not in names:
+        names.append(player_name)
+    return "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+
+
+def claims_player_handover(text: Any, player_name: str = "",
+                           *, bare: bool = True) -> bool:
+    """True when prose claims an NPC physically handed an item to the player.
+
+    Dialogue has no effect layer: an NPC can only speak.  A reply like
+    "摸出一把干草茎递过来" (or a ``remember`` note saying "给旅人一小把干草茎")
+    writes a phantom gift into prose and memory while the inventory never
+    changes.  The caller rejects/retries or strips such claims.
+    """
+    raw = str(text or "")
+    if not raw:
+        return False
+    refs = _player_ref_pattern(player_name)
+    verbs = "|".join(re.escape(v) for v in _HANDOVER_RECIPIENT_VERBS)
+    if re.search(rf"(?:{verbs})\s*(?:了|给)?\s*(?:{refs})", raw):
+        return True
+    excludes = "|".join(re.escape(w) for w in _GIVE_REF_EXCLUDE)
+    if re.search(rf"给(?:了|与|予)?\s*(?:{refs})(?!\s*(?:{excludes}))", raw):
+        return True
+    if bare and _HANDOVER_BARE_RE.search(raw):
+        return True
+    return False
+
+
+def strip_handover_claims(text: Any, player_name: str = "",
+                          fallback: str = "") -> str:
+    """Drop sentences that claim a physical hand-over to the player."""
+    raw = str(text or "")
+    if not raw or not claims_player_handover(raw, player_name):
+        return raw
+    parts = re.split(r"(?<=[。！？!?\n])", raw)
+    kept = [p for p in parts if p and not claims_player_handover(p, player_name)]
+    cleaned = "".join(kept).strip()
+    return cleaned or fallback
 
 
 def clean_world_text(value: Any, fallback: str = "") -> str:

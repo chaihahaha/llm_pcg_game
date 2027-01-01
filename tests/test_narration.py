@@ -115,9 +115,21 @@ class TestFactsThenNarration(unittest.TestCase):
                                 source="engine")
         ev = g.store.get_event(eid)
         line = render.format_event(ev)
-        self.assertIn("died", line)
-        self.assertIn("starvation", line)
+        self.assertIn("死亡", line)
+        self.assertIn("饿死", line)
+        self.assertNotIn("died", line)
+        self.assertNotIn("starvation", line)
         self.assertNotIn("·", line)          # no invented punctuation/flavour
+        # raw simulator facts must stay Chinese and hide internal ids
+        eid = g.store.add_event(g.world_id, 6, 3, None, 1, 1, "sim", "",
+                                {"action": "foraged", "actor": "马二棚", "actor_id": 5,
+                                 "terrain": "tall_grass"}, source="engine")
+        line = render.format_event(g.store.get_event(eid))
+        self.assertIn("采集", line)
+        self.assertIn("马二棚", line)
+        self.assertNotIn("foraged", line)
+        self.assertNotIn("actor_id", line)
+        self.assertNotIn("tall_grass", line)
 
     def test_narration_uses_facts_without_inventing(self):
         """The prompt must hand the model the facts and forbid new events."""

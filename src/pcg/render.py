@@ -4,6 +4,7 @@ No GUI — just text.  "Clicking a tile" is `inspect <x> <y>`.
 """
 from __future__ import annotations
 
+import re
 from typing import Dict, Optional, Tuple
 
 from .terrain import TERRAIN, default_desc, symbol_of
@@ -158,10 +159,12 @@ def render_view(wm, cx: int, cy: int, size: int = 16, player=None) -> str:
     lines.append(legend_line(wm, tiles, objs))
     if npcs:
         from .sim import mood_label
-        near = sorted(npcs, key=lambda n: abs(n["x"] - cx) + abs(n["y"] - cy))[:6]
-        lines.append("附近人物：" + "，".join(
-            f"{n['name']}({n['role']},{mood_label(n.get('mood')) or '平静'})[{n['x']},{n['y']}]"
-            for n in near))
+        living = [n for n in npcs if n.get("alive", 1)]
+        near = sorted(living, key=lambda n: abs(n["x"] - cx) + abs(n["y"] - cy))[:6]
+        if near:
+            lines.append("附近人物：" + "，".join(
+                f"{n['name']}({n['role']},{mood_label(n.get('mood')) or '平静'})[{n['x']},{n['y']}]"
+                for n in near))
     return "\n".join(lines)
 
 
@@ -232,19 +235,26 @@ def render_tile_info(wm, x: int, y: int, describe: bool = True) -> str:
 
 
 def format_event(ev: dict) -> str:
-    """A history line: the model's prose if it exists, otherwise a dry fact dump.
+    """A history line: the model's prose if it exists, otherwise a Chinese fact.
 
-    Engine events deliberately carry no authored text, so an un-narrated one is
-    shown as its structured fields — data, not invented flavour.
+    Engine events deliberately carry no authored text.  When narration has not
+    caught up yet, render the structured fact through the same pure-Chinese
+    formatter the narrator reads: raw English keys and internal ids such as
+    ``actor_id`` must never leak to the player.
     """
     text = (ev.get("summary") or "").strip()
     if text:
         return text
     data = ev.get("data") or {}
     if not data:
-        return f"[{ev.get('kind', 'event')}]"
-    body = " ".join(f"{k}={v}" for k, v in data.items() if k != "action")
-    return f"[{data.get('action', ev.get('kind', 'event'))}] {body}".strip()
+        return f"[{ev.get('kind', '事件')}]"
+    if data.get("action") == "generated":
+        lod = {0: "世界", 1: "区域", 2: "子区域", 3: "地块"}.get(
+            int(data.get("lod", 3) or 3), "地域")
+        return f"{lod}「{data.get('name', '')}」生成"
+    from . import prompts
+    line = prompts.fact_to_chinese(ev)
+    return re.sub(r"^第\d+天\d{2}时\s*", "", line).strip() or "发生了一件事"
 
 
 def render_status(player, tick: int, weather: str = "", quest: Optional[dict] = None,
@@ -281,6 +291,7 @@ def render_help() -> str:
         "  rules                    查看被改写过的世界法则与钩子（monkey patch）\n"
         "  legend                   查看完整符号表与本世界的地名用词\n"
         "  story                    查看当前任务\n"
+        "  complete [说明]          完成当前任务（也可用 do 让模型在真正达成目标时自动结算）\n"
         "  newstory                 让说书人立刻生成新任务\n"
         "  journal [n]              查看最近事件\n"
         "  world                    查看世界圣经（国家/魔法/科技）\n"

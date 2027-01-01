@@ -653,7 +653,7 @@ class Store:
         # derived from the old one instead of blanking the object.
         new_desc = str(desc or "").strip()[:200]
         if not new_desc:
-            prev = str(obj.get("desc") or "").strip()
+            prev = str(obj.get("desc") or "").strip().split("（原为：")[0].strip()
             new_desc = (f"已成残迹（原为：{prev[:120]}）" if prev
                         else f"{obj['name']}已毁，只剩残迹。")
         self.conn.execute(

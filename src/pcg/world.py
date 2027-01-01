@@ -16,6 +16,7 @@ more than one parent summary plus a handful of digests.
 """
 from __future__ import annotations
 
+from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import prompts
@@ -421,13 +422,79 @@ class WorldManager:
 
     def _gen_chunk(self, parent: dict, nx: int, ny: int, size: int) -> Tuple[str, str, dict]:
         seed = int(self.store.get_world(self.world_id)["seed"])
-        msgs = prompts.build(self.world_bible(), prompts.chunk_task(seed, parent, nx, ny, size))
+        # Give the model the neighbours that already exist so it stops re-inventing
+        # the same people in adjacent chunks (which used to produce 枯井婆·2/·3).
+        center_x, center_y = nx + size // 2, ny + size // 2
+        nearby = self.store.npcs_near(self.world_id, center_x, center_y,
+                                      size * 2, limit=24)
+        existing = [{"name": n["name"], "race": n.get("race", ""),
+                     "role": n.get("role", "")} for n in nearby]
+        # sibling chunk names in the same parent zone: without these the model
+        # happily generated "冷窖坡" four times and "半塌驿墙" three times.
+        sibling_names = []
+        sibling_pos: Dict[str, Tuple[int, int]] = {}
+        try:
+            for n in self.store.children_of(parent["id"]):
+                if int(n.get("lod") or 0) != LOD_CHUNK:
+                    continue
+                sname = str(n.get("name") or "").strip()
+                if sname and sname not in sibling_names:
+                    sibling_names.append(sname)
+                    sibling_pos[sname] = (int(n.get("x") or 0), int(n.get("y") or 0))
+        except Exception:  # noqa: BLE001 - prompt hint is best-effort
+            sibling_names = []
+            sibling_pos = {}
+        # Parent zone features (a ruined wall, a stream, a stele base) are also
+        # obvious names the model copies for every new chunk; include them in
+        # the forbidden list alongside existing sibling chunk names.
+        parent_features = []
+        try:
+            pdata = parent.get("data") or {}
+            for feat in (pdata.get("features") or []):
+                if isinstance(feat, dict):
+                    fname = str(feat.get("name") or "").strip()
+                    if fname and fname not in parent_features:
+                        parent_features.append(fname)
+        except Exception:  # noqa: BLE001
+            parent_features = []
+        used_places = list(dict.fromkeys(sibling_names + parent_features))
+        msgs = prompts.build(self.world_bible(),
+                             prompts.chunk_task(seed, parent, nx, ny, size,
+                                                existing_npcs=existing,
+                                                existing_places=used_places))
         data = self.llm.json(msgs, task="chunk", max_tokens=1100, temperature=0.65, default={})
         # F-16: the model authors the place name; coordinates are a fallback only.
         name = clean_world_text(
             _field(data, "name", "place_name", "chunk_name", "title"))[:8]
         if not name or name.startswith("地块") or "," in name:
             name = f"地块 {nx},{ny}"
+        # Prompts alone did not stop the local model from naming two adjacent
+        # chunks 「断碑石座」 in one look; disambiguate deterministically.
+        if name in used_places:
+            base = name[:6]
+            dx = dy = 0
+            if name in sibling_pos:
+                ex, ey = sibling_pos[name]
+                dx, dy = nx - ex, ny - ey
+            if dx > 0:
+                dirs = ["东梁", "北岗", "西坳", "南坡"]
+            elif dx < 0:
+                dirs = ["西梁", "北岗", "东梁", "南坡"]
+            elif dy > 0:
+                dirs = ["南坡", "东梁", "西坳", "北岗"]
+            else:
+                dirs = ["北岗", "东梁", "西坳", "南坡"]
+            candidate = name
+            for suffix in dirs:
+                candidate = (base + suffix)[:8]
+                if candidate not in used_places:
+                    break
+            if candidate in used_places:
+                i = 2
+                while f"{base}{i}" in used_places:
+                    i += 1
+                candidate = f"{base}{i}"[:8]
+            name = candidate
         parent_name = clean_world_text(parent.get("name", ""))
         summary = clean_world_text(_field(data, "summary", "overview"),
                                    f"{parent_name}的一部分")
@@ -507,6 +574,11 @@ class WorldManager:
                 self.store.upsert_tile(self.world_id, ox + i, oy + j, terr,
                                        biome=normalize(terr), desc="", tick=tick)
 
+        # Move any passable region in this chunk that is still walled off from
+        # already generated neighbours (the per-chunk _connect_passable only
+        # links components inside this 16x16 block).
+        self._link_chunk_to_neighbors(node)
+
         for feat in data.get("features", []):
             fx, fy = ox + int(feat["x"]), oy + int(feat["y"])
             kind = str(feat.get("kind", "object"))
@@ -515,11 +587,21 @@ class WorldManager:
                                   solid=_OBJ_SOLID.get(kind, 0), tick=tick)
 
         name_map = {}
+        skipped = set()
         occupied: set = set()
         for n in data.get("npcs", []):
-            original = str(n.get("name", "无名者"))
-            name = self._unique_npc_name(original)
-            name_map[original.strip()] = name
+            original = str(n.get("name", "无名者")).strip()[:20] or "无名者"
+            # Adjacent chunks used to get suffixed clones (枯井婆·2/·3) when they
+            # independently invented the same person.  One name is one person:
+            # skip the duplicate instead of splitting the identity.
+            if original in name_map or self.store.find_npc_by_name(self.world_id, original):
+                skipped.add(original)
+                if self.logger:
+                    self.logger.info("skip duplicate NPC %s in chunk (%d,%d)",
+                                     original, ox, oy)
+                continue
+            name = original
+            name_map[original] = name
             # The model picks NPC coordinates freely and happily drops people
             # inside a forest or a lake, where the player can never reach them.
             # Snap them to the nearest walkable tile inside the chunk instead.
@@ -542,10 +624,14 @@ class WorldManager:
             a_raw = clean_world_text(rel.get("a")).strip()
             a = name_map.get(a_raw, "")
             b_raw = clean_world_text(rel.get("b")).strip()
-            if not b_raw:
+            if not b_raw or a_raw in skipped or b_raw in skipped:
                 continue
-            b = name_map.get(b_raw, b_raw)
-            b_kind = "npc" if b_raw in name_map else "nation"
+            if b_raw in name_map:
+                b = name_map[b_raw]
+                b_kind = "npc"
+            else:
+                b = b_raw
+                b_kind = "nation"
             if not a or not b:
                 continue
             if b_kind == "nation" and self.store.get_nation(self.world_id, b) is None:
@@ -758,8 +844,276 @@ class WorldManager:
             base = self._dominant_char(out)
             if base:
                 mix = [(CODE_TO_TERRAIN[base], 0.55)] + [(n, w) for n, w in mix if n != CODE_TO_TERRAIN[base]]
-            return [self._procedural_row(seed, nx, ny, j, size, mix) for j in range(size)]
-        return out
+            out = [self._procedural_row(seed, nx, ny, j, size, mix) for j in range(size)]
+        return self._connect_passable(out, size)
+
+    @staticmethod
+    def _connect_passable(rows: List[str], size: int) -> List[str]:
+        """Carve a short entrance so isolated passable pockets are reachable.
+
+        Models sometimes draw a secret chamber (``+++``) boxed in by ``#``;
+        without an entrance its object can never be inspected or touched.
+        Connect every passable component to the largest one by carving the
+        cheapest solid path with the dominant local passable terrain.
+        """
+        grid = [list(row[:size].ljust(size, "#")) for row in rows[:size]]
+        if not grid or not any(grid):
+            return rows
+        passable = lambda ch: not is_solid(CODE_TO_TERRAIN.get(ch, "grass"))
+        seen = set()
+        comps: List[List[Tuple[int, int]]] = []
+        for y in range(size):
+            for x in range(size):
+                if (x, y) in seen or not passable(grid[y][x]):
+                    continue
+                comp: List[Tuple[int, int]] = []
+                dq = deque([(x, y)])
+                seen.add((x, y))
+                while dq:
+                    cx, cy = dq.popleft()
+                    comp.append((cx, cy))
+                    for nx2, ny2 in ((cx + 1, cy), (cx - 1, cy),
+                                     (cx, cy + 1), (cx, cy - 1)):
+                        if not (0 <= nx2 < size and 0 <= ny2 < size):
+                            continue
+                        if (nx2, ny2) in seen or not passable(grid[ny2][nx2]):
+                            continue
+                        seen.add((nx2, ny2))
+                        dq.append((nx2, ny2))
+                comps.append(comp)
+        if len(comps) <= 1:
+            return ["".join(r) for r in grid]
+        main = set(max(comps, key=len))
+        counts: Dict[str, int] = {}
+        for comp in comps:
+            for cx, cy in comp:
+                ch = grid[cy][cx]
+                counts[ch] = counts.get(ch, 0) + 1
+        fill = max(counts.items(), key=lambda kv: kv[1])[0] if counts else "."
+        INF = 10 ** 9
+        dist = {cell: 0 for cell in main}
+        parent: Dict[Tuple[int, int], Optional[Tuple[int, int]]] = {
+            cell: None for cell in main}
+        dq = deque(main)
+        while dq:
+            cx, cy = dq.popleft()
+            base_d = dist[(cx, cy)]
+            for nx2, ny2 in ((cx + 1, cy), (cx - 1, cy),
+                             (cx, cy + 1), (cx, cy - 1)):
+                if not (0 <= nx2 < size and 0 <= ny2 < size):
+                    continue
+                cost = 0 if passable(grid[ny2][nx2]) else 1
+                nd = base_d + cost
+                cell = (nx2, ny2)
+                if nd < dist.get(cell, INF):
+                    dist[cell] = nd
+                    parent[cell] = (cx, cy)
+                    if cost == 0:
+                        dq.appendleft(cell)
+                    else:
+                        dq.append(cell)
+        for comp in comps:
+            if any(cell in main for cell in comp):
+                continue
+            target = min(comp, key=lambda c: dist.get(c, INF))
+            if dist.get(target, INF) >= INF:
+                continue
+            cur: Optional[Tuple[int, int]] = target
+            while cur is not None and cur not in main:
+                cx, cy = cur
+                if not passable(grid[cy][cx]):
+                    grid[cy][cx] = fill
+                cur = parent.get(cur)
+        return ["".join(r) for r in grid]
+
+    def _carve_tile(self, x: int, y: int, terrain: str, tick: int) -> None:
+        """Turn a solid tile into passable terrain for a generation-time link."""
+        tile = self.store.get_tile(self.world_id, x, y) or {}
+        data = dict(tile.get("data") or {})
+        data.pop("detail", None)
+        self.store.update_tile_fields(
+            self.world_id, x, y, terrain=terrain, biome=normalize(terrain),
+            name="", desc="", data=data, updated_tick=tick)
+
+    def _link_chunk_to_neighbors(self, node: dict) -> int:
+        """Carve a doorway from a freshly materialised chunk to its neighbours.
+
+        ``_connect_passable`` only joins passable pockets inside one 16x16
+        chunk.  A chunk whose passable area never touches a passable tile of an
+        adjacent chunk stays sealed off from the rest of the map (an
+        unreachable valley with NPCs and objects).  Run a 0-1 BFS from this
+        chunk's passable tiles across the four adjacent generated chunks; carve
+        the cheapest solid path to the nearest neighbouring passable tile.
+        """
+        cs = self.chunk_size
+        ox, oy = int(node["x"]), int(node["y"])
+        tick = self.tick()
+        near = self.store.list_tiles(self.world_id, ox - cs, oy - cs,
+                                     ox + 2 * cs - 1, oy + 2 * cs - 1)
+        terrain: Dict[Tuple[int, int], str] = {
+            (int(t["x"]), int(t["y"])): str(t.get("terrain") or "grass")
+            for t in near
+        }
+
+        def inside(x: int, y: int) -> bool:
+            return ox <= x < ox + cs and oy <= y < oy + cs
+
+        mine = [xy for xy, tr in terrain.items()
+                if inside(xy[0], xy[1]) and not is_solid(tr)]
+        if not mine:
+            return 0
+        INF = 10 ** 9
+        dist: Dict[Tuple[int, int], int] = {xy: 0 for xy in mine}
+        parent: Dict[Tuple[int, int], Optional[Tuple[int, int]]] = {
+            xy: None for xy in mine}
+        dq = deque(mine)
+        target: Optional[Tuple[int, int]] = None
+        while dq:
+            cx, cy = dq.popleft()
+            d = dist[(cx, cy)]
+            if not inside(cx, cy) and not is_solid(terrain[(cx, cy)]):
+                target = (cx, cy)
+                break
+            for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+                nxt = (cx + dx, cy + dy)
+                tr = terrain.get(nxt)
+                if tr is None:
+                    continue
+                cost = 1 if is_solid(tr) else 0
+                nd = d + cost
+                if nd < dist.get(nxt, INF):
+                    dist[nxt] = nd
+                    parent[nxt] = (cx, cy)
+                    if cost:
+                        dq.append(nxt)
+                    else:
+                        dq.appendleft(nxt)
+        # No neighbour generated yet, or already linked passably.
+        if target is None or dist.get(target, 0) == 0:
+            return 0
+        counts: Dict[str, int] = {}
+        for xy in mine:
+            tr = terrain[xy]
+            counts[tr] = counts.get(tr, 0) + 1
+        fill = max(counts.items(), key=lambda kv: kv[1])[0]
+        carved = 0
+        cur: Optional[Tuple[int, int]] = target
+        while cur is not None:
+            if is_solid(terrain[cur]):
+                self._carve_tile(cur[0], cur[1], fill, tick)
+                carved += 1
+            cur = parent.get(cur)
+        if carved and self.logger:
+            self.logger.info("chunk (%d,%d) linked to neighbours by carving %d tile(s)",
+                             ox, oy, carved)
+        return carved
+
+    def repair_passable_connectivity(self, anchor: Optional[Tuple[int, int]] = None) -> int:
+        """Join every materialised passable pocket to the anchor's region.
+
+        Older saves can contain valleys sealed across chunk borders by the
+        per-chunk generator.  Audit all materialised tiles once and carve the
+        cheapest solid path from the anchor's component to each detached
+        component.  Returns the number of solid tiles carved (0 if healthy).
+        """
+        cs = self.chunk_size
+        nodes = self.store.nodes_of_lod(self.world_id, LOD_CHUNK)
+        if not nodes:
+            return 0
+        x0 = min(int(n["x"]) for n in nodes)
+        y0 = min(int(n["y"]) for n in nodes)
+        x1 = max(int(n["x"]) for n in nodes) + cs - 1
+        y1 = max(int(n["y"]) for n in nodes) + cs - 1
+        terrain: Dict[Tuple[int, int], str] = {
+            (int(t["x"]), int(t["y"])): str(t.get("terrain") or "grass")
+            for t in self.store.list_tiles(self.world_id, x0, y0, x1, y1)
+        }
+        if not terrain:
+            return 0
+
+        def passable(xy: Tuple[int, int]) -> bool:
+            tr = terrain.get(xy)
+            return tr is not None and not is_solid(tr)
+
+        start: Optional[Tuple[int, int]] = None
+        if anchor is not None:
+            cand = (int(anchor[0]), int(anchor[1]))
+            if passable(cand):
+                start = cand
+        if start is None:
+            player = self.store.get_player(self.world_id) or {}
+            if player:
+                cand = (int(player.get("x", 0)), int(player.get("y", 0)))
+                if passable(cand):
+                    start = cand
+        if start is None:
+            start = next((xy for xy in sorted(terrain) if passable(xy)), None)
+        if start is None:
+            return 0
+        counts: Dict[str, int] = {}
+        for tr in terrain.values():
+            if not is_solid(tr):
+                counts[tr] = counts.get(tr, 0) + 1
+        fill = max(counts.items(), key=lambda kv: kv[1])[0] if counts else "grass"
+        tick = self.tick()
+        total = 0
+        INF = 10 ** 9
+        while True:
+            main = {start}
+            dq = deque([start])
+            while dq:
+                cx, cy = dq.popleft()
+                for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+                    nxt = (cx + dx, cy + dy)
+                    if nxt in main or not passable(nxt):
+                        continue
+                    main.add(nxt)
+                    dq.append(nxt)
+            remaining = {xy for xy in terrain if passable(xy) and xy not in main}
+            if not remaining:
+                break
+            dist: Dict[Tuple[int, int], int] = {xy: 0 for xy in main}
+            parent: Dict[Tuple[int, int], Optional[Tuple[int, int]]] = {
+                xy: None for xy in main}
+            dq = deque(main)
+            target: Optional[Tuple[int, int]] = None
+            while dq:
+                cx, cy = dq.popleft()
+                d = dist[(cx, cy)]
+                if (cx, cy) in remaining:
+                    target = (cx, cy)
+                    break
+                for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+                    nxt = (cx + dx, cy + dy)
+                    tr = terrain.get(nxt)
+                    if tr is None:
+                        continue
+                    cost = 1 if is_solid(tr) else 0
+                    nd = d + cost
+                    if nd < dist.get(nxt, INF):
+                        dist[nxt] = nd
+                        parent[nxt] = (cx, cy)
+                        if cost:
+                            dq.append(nxt)
+                        else:
+                            dq.appendleft(nxt)
+            if target is None:
+                break
+            carved_path: List[Tuple[int, int]] = []
+            cur = parent.get(target)
+            while cur is not None:
+                if is_solid(terrain[cur]):
+                    carved_path.append(cur)
+                cur = parent.get(cur)
+            if not carved_path:
+                break
+            for xy in carved_path:
+                self._carve_tile(xy[0], xy[1], fill, tick)
+                terrain[xy] = fill
+                total += 1
+        if total and self.logger:
+            self.logger.info("connectivity repair carved %d tile(s) in world", total)
+        return total
 
     @staticmethod
     def _rows_are_sane(rows: List[str], size: int) -> bool:

@@ -8,8 +8,9 @@ Rule 3: prompts never contain raw world state, only bounded digests.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .effects import MAX_REACH
 from .terrain import TERRAIN, legend_text
 
 SYSTEM = (
@@ -198,13 +199,38 @@ def zone_task(seed: int, region: Dict[str, Any], zx: int, zy: int, size: int) ->
     )
 
 
-def chunk_task(seed: int, zone: Dict[str, Any], cx: int, cy: int, size: int) -> str:
+def chunk_task(seed: int, zone: Dict[str, Any], cx: int, cy: int, size: int,
+               existing_npcs: Optional[list] = None,
+               existing_places: Optional[list] = None) -> str:
     feats = "；".join(f"{f.get('name','')}" for f in (zone.get("data", {}).get("features") or [])[:3])
     maxc = size - 1
+    roster = ""
+    if existing_places:
+        names = [str(x).strip() for x in existing_places if str(x).strip()][:12]
+        if names:
+            roster += (
+                "【同区域已有地块名（新地块不得重名或只改一字）】"
+                + "、".join(dict.fromkeys(names)) + "\n"
+            )
+    if existing_npcs:
+        briefs = []
+        for n in existing_npcs[:24]:
+            if not isinstance(n, dict):
+                continue
+            label = "".join(str(x or "") for x in (n.get("race"), n.get("role"))) or "居民"
+            briefs.append(f"{n.get('name', '')}（{label}）")
+        if briefs:
+            roster += (
+                "【附近已有居民（已经真实存在于世界中，不要重复生成他们）】"
+                + "；".join(briefs) + "\n"
+                "★ npcs 里的 name 必须是这些名字之外的新人物，不得同名、不得改字复用，"
+                "也不得为已有角色生成分身；若本块有他们的亲友，可在 relations 里用上面的原名引用。\n"
+            )
     return (
-        f"[[TASK:chunk]][[BIOME:{_dominant(zone)}]][[SEED:{seed}]]\n"
+        f"[[TASK:chunk]][[BIOME:{_dominant(zone)}]][[SEED:{seed}]][[POS:{cx},{cy}]]\n"
         f"父级子区域「{zone.get('name','')}」概要：{str(zone.get('summary',''))[:120]}\n"
         f"附近地名：{feats or '无'}\n"
+        f"{roster}"
         f"生成其中一块 {size}x{size} 的地块（左上角世界坐标 {cx},{cy}）。"
         f"用 {size}x{size} 的网格（x 向右 0-{maxc}，y 向下 0-{maxc}）描述地貌。输出 JSON："
         '{"name":"地块地名(2-6字，像真实地名)","summary":"地块概要(30-60字)","weather":"当前天气(4-10字)",'
@@ -229,6 +255,9 @@ def chunk_task(seed: int, zone: Dict[str, Any], cx: int, cy: int, size: int) -> 
         "这样图例和查看时就能解释这些符号，玩家不会看到一堆没有说明的字母。"
         "★ npcs 的 x/y 必须落在【可通行】的地形上（草甸/高草/沙地/农田/道路/遗迹等），"
         "不要把人放在森林(T)、山岩(#)、水(~)、熔岩(!)里，否则玩家永远走不到他身边。"
+        "★ 地物与概要只写当前静态可见的景物与痕迹，不得暗示存在未列入 npcs 的活人正在求救、"
+        "被困或持续制造声响（如「深处传来呼救声」「拍土声还没停」「屋里有人呻吟」）；"
+        "除非对应人物确实在 npcs 中，否则不要写这类悬而未决的活人线索。\n"
         "所有文本字段（地名、概要、地物、人物、关系备注、地形本地叫法）"
         "只能使用简体中文，不得夹带英文单词。"
     )
@@ -243,6 +272,8 @@ def tile_task(seed: int, tile: Dict[str, Any], zone_name: str, chunk_summary: st
         f"格上物体：{objects or '无'}\n"
         f"请为这一格（世界坐标 {tile.get('x')},{tile.get('y')}）写具体描述。输出 JSON："
         '{"name":"地形短名(2-6字)","desc":"感官化描述(30-60字)","detail":"再细看会注意到的细节(20-50字)"}'
+        "\n描写只写静止的景物、气味、痕迹与天气；格上物体与人物以【格上物体】为准，"
+        "不得凭空添加正在求救的被困者、持续传来的呼救声或拍土声之类的活人线索。"
         "\n所有文本字段只能使用简体中文，不得夹带英文单词。"
     )
 
@@ -268,6 +299,11 @@ EVOLVE_CHANGES_DOC = (
     "\"race\":\"民族\",\"role\":\"身份\",\"personality\":\"性格\"}。"
     "object 的最新现状必须写在 desc（不能只写 note）；relation 的 value 必须是整数，"
     "不能填整句说明，且 kind 与 note 必须填写。"
+    "relation 与 memory 不要填 set 字段：relation 写 kind/value/note，memory 写 text。"
+    "同一个既有 NPC 必须逐字使用原名，不得写别名或改字（如把「常六」写成「枯六」）；"
+    "不要新造与既有 NPC 名字相近的人物。"
+    "若 status 或 note 写某人已离开、启程、动身、北上、南下或迁走，必须同时填写该 NPC 的 move，"
+    "否则系统会拒绝这条变更；没有实际移动时不要写他已经离开。"
 )
 
 EVOLVE_FOLLOWUP_PROMPT = (
@@ -284,7 +320,8 @@ def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
                 higher_digest: str, neighbor_digest: str, hour: int, day: int,
                 allow_tiles: bool, elapsed_hours: int = 0, period_hours: int = 0,
                 bbox: Tuple[int, int, int, int] | None = None,
-                scope_history: str = "") -> str:
+                scope_history: str = "", player_digest: str = "",
+                active_quest: str = "") -> str:
     tile_rule = (
         "本层允许用 tile 改动单格地形（谨慎使用，最多 1 处）。"
         if allow_tiles else "本层不要改动单格地形。"
@@ -320,8 +357,28 @@ def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
         f"{leap}"
         f"【本层对象】{scope_desc}\n"
         f"【本层往事（你此前概括的长期走向，必须承接，不得当作没发生）】{scope_history or '（还没有）'}\n"
-        f"【本层近期历史】{local_digest or '无'}\n"
-        f"【更高层级(LOD 更高)的演化结果】{higher_digest or '无'}\n"
+        "【玩家边界（所有层级都必须遵守）】玩家是独立行动者，系统不会执行你虚构的玩家行为。"
+        "不要替玩家做决定，不要让任何 NPC 在演化中向玩家递交、赠送、塞给或转交任何物品"
+        "（包括信物、解药、钥匙、钱、食物），也不要写玩家获得、失去、接过、携带或使用某物；"
+        "需要玩家亲自参与的关键交接必须留到玩家实际对话或行动时发生。\n"
+        + (f"【玩家（旅人）已经完成、不可撤销的行动】{player_digest}\n"
+           "这些行动已经真实发生并改变了世界状态：玩家拿走/取出的东西已经在玩家手里，不在原处；"
+           "玩家牵走/交付的动物已经不在原处；玩家完成的交易已经完成。"
+           "不得再写成由 NPC 刚刚抢先完成、重新找到、取出、哄回、交付或重复完成，"
+           "也不能改写成由孙跛脚、何婶或其他任何 NPC 抢先重做；"
+           "NPC 只能得知、看见、谈论或承接玩家行动的结果。若旧事件与玩家行动矛盾，以玩家行动为准。"
+           "不要替玩家虚构上面列表之外的新动作、位置或随身物品；events 中不得描写玩家此刻正在本层"
+           "收拢、携带、赶路或离开，也不得说玩家还带着已经交出/用掉的物品；"
+           "玩家只能以已完成行动的结果出现在他人的叙述里。\n"
+           if player_digest else "")
+        + (f"【当前主线任务（玩家正在亲自处理，世界演化不得替玩家提前完成）】{active_quest}\n"
+           "在玩家亲手完成该任务前，不要写出让任务核心困境自行消失或已经解决的进展"
+           "（例如病人未经用药就痊愈、失踪者自行归来、债务被莫名还清）；"
+           "也不得让 NPC 凭空把过关信物、解药、钥匙、线索物等任务关键物品交给玩家或说玩家已经拿到；"
+           "可以维持、恶化、由旁人照料或等待，但关键转折必须留给玩家行动。\n"
+           if active_quest else "")
+        + f"【本层近期历史】{local_digest or '无'}\n"
+        + f"【更高层级(LOD 更高)的演化结果】{higher_digest or '无'}\n"
         f"【相邻对象现状】{neighbor_digest or '无'}\n"
         "请推演本层下一个时间步的变化。只调用一次 report_evolution，不要在正文里写分析、提纲、"
         "编号列表或 Markdown；在参数里填写更新后的 summary/history/weather/events，"
@@ -333,7 +390,20 @@ def evolve_task(lod_name: str, seed: int, scope_desc: str, local_digest: str,
         "必须用 object 的 id 与更新后的 desc（或 destroyed:true）记录。\n"
         f"{EVOLVE_CHANGES_DOC}\n"
         "npc/memory 的 name 必须是既有 NPC 的名字，不是 id；所有 x/y 一律使用【世界坐标】，越界会被拒绝。"
-        "必须与更高层级的历史走向自洽，变化要小而具体、避免每步剧变。\n"
+        "同一人物必须始终使用既有名字，禁止改字、缩写、合并或起别名，也不要新造姓名相近的人物。"
+        "【本层往事】里已经长期存在的事可以延续或变化，但不要再次写成「首次发生」「偶尔才会」。"
+        "【本层近期历史】与既有事件里已经写过、并未发生实质变化的事，不要换个说法再播报一遍；"
+        "没有新的实质变化时 events 留空，不要反复写同一人物还在做同一件事、同一墙皮还在剥落或"
+        "同一溪冰还在增厚。\n"
+        "【人物行动约束】NPC 需求里写着「处境昏睡」或状态是昏倒/昏睡/沉睡的人，此刻失去行动能力："
+        "不得写他赶路、监视、搜寻、搬运、警戒、采割或发言，也不得在 changes 里移动他；"
+        "只能写其昏睡、被照料、守在旁边或醒来。\n"
+        "【旧危机不得复活】已经获救、已死亡或已离开的人物不得再次写成被困、遇险或重新陷入"
+        "早已解决的旧危机；若要写被困者，必须是本层 NPC 现状里此刻确实处于该处境的人。"
+        "既有物体或格子描述里残留的「呼救声」「拍土声」「有人还没放弃」等旧文字只是陈旧景物，"
+        "若现状里没有对应人物，不得据此新编被困者、求救者或幸存者。\n"
+        "【玩家（旅人）已经完成、不可撤销的行动】里已经发生的事（例如玩家已经找到走失的羊、已经取走私盐包、"
+        "已经交付物品）不得再写成由 NPC 刚刚抢先完成或重复完成，只能承接其结果继续发展。\n"
         f"{tile_rule}"
         "只有改写世界法则级别的事件才用 patch 类改动（大多数时间步不要产出）。"
         "relation/memory 里的名字必须是本层或相邻对象里已有的名字；"
@@ -372,11 +442,20 @@ def dialogue_task(seed: int, npc: Dict[str, Any], world_brief: str, place: str,
         f"玩家说：{player_line}\n"
         f"玩家当前任务：{quest or '暂无'}\n"
         "用 NPC 的口吻在回复正文里回答（1-3 句，符合身份、性格与当地见闻，可以夹带线索或提出请求）。"
+        "必须让 NPC 直接开口说出具体的话（台词用引号）；禁止写成第三人称剧情摘要"
+        "（例如「他可以告诉旅人哪里……算是给了个方向」），必须实际给出方向、地名、"
+        "价钱、条件或办法等具体信息，不能用「给了个方向」之类概述代替回答。"
+        "回复里称呼对方用「你」或「旅人」，不要出现「玩家」这个称呼。"
         "绝不能与上述记忆、亲历之事或先前对话矛盾；不要编造未记录的外貌特征，"
         "不要给出与记录不符的人数/伤亡数字；若玩家问到你不知道的事，就承认不知道。"
         "你只能谈论本档案里真实发生过的事，不得虚构玩家做过什么、看过什么方向、说过什么话、去过哪里；"
         "也不要说破你不知道的信息。若态度是敌视/厌恶，你不可能与玩家寒暄或帮忙，"
         "回答只能是威胁、咒骂、驱赶，或直接动手。"
+        "你只能开口说话，不能真的把任何物品递到玩家手里：禁止在回复正文里描写"
+        "“递给你/塞给你/递过来/把某物交给对方/拿着”等已经交付物品的动作，也不能说已把某物送给对方；"
+        "若要给东西，只能口头许诺或告诉对方去哪里取/怎么换，实际交付须由玩家自行行动完成。"
+        "remember 只能记录谈话内容、态度或口头承诺，绝不能写成“给了旅人某物/已交付某物”之类已完成的事实；"
+        "update_relation 的备注同样不得声称已交付物品。"
         "回答后用 npc_reaction 声明情绪与行动；若本次对话确有新信息，用 remember 记下（0-2 条）；"
         "关系有变化时用 update_relation；若引出任务，用 update_quest。"
         "回复正文与工具里的文本字段（记忆、备注、任务标题与概要）只能使用简体中文，"
@@ -423,43 +502,115 @@ def story_task(seed: int, player_brief: str, world_brief: str, recent: str,
         "正文 content 可留空或只写一句引子，不要长篇散文。\n"
         "任务线要与当前地理、世界大势或当地传闻挂钩，规模可完成（数分钟到十几分钟）。"
         "如果上一条线索未完成，应当推进它而不是凭空另起炉灶。"
+        "引用名录中的人物时必须逐字使用名录里的完整姓名，同一人物前后称呼一致，"
+        "禁止改字、缩写、合并或另起别名（例如不得把名录里的「常六」写成别的名字），"
+        "也不要引入与名录人物姓名相近的新角色。"
+        "已经发生过的事件可以延续或再次发生，但不得把既有事实写成从未发生过的「首次」，"
+        "也不要与【最近发生的事】或【玩家已经经历过的事件线】矛盾。"
+        "名录里的人物当前状态与近况是此刻的事实；如果地理概要、节点摘要或旧事件提到某人"
+        "「被困/失踪/待救」而其人物状态显示已获救、已脱险或已死亡，必须以后者为准，"
+        "不得再设计让玩家去救已经获救的人、寻找已经找回的人或重做已经完成的事。"
         "禁止写与【当前地理与周边】矛盾的方位或地名；故事中的地名、人物、物体必须来自上面的名录、世界背景，"
         "或属于 ensure_entity。\n"
         "专有名词只能使用世界专名表与本任务名录里已有的词汇，禁止新造未入表的术语或堆砌生造词根。\n"
         "refs 必须列出故事实际引用的每个实体（kind 取 npc|nation|object|place|zone|chunk），"
         "name 必须与名录或地名完全一致，不得编造。"
-        "如果剧情必须出现一位名录里没有的新人物，只能把它写进 ensure_entity（最多 2 位，"
-        "系统会在玩家附近把它真实生成到世界里），并在 refs 中以 kind=npc 引用同名；"
+        "如果剧情必须出现一位名录里没有的新人物，只能把它写进 ensure_entity（最多 2 项，"
+        "kind 填 npc），系统会在玩家附近把人物真实生成到世界里，并在 refs 中以 kind=npc 引用同名；"
         "不得虚构未落地的角色。"
+        "如果剧情必须出现名录里没有的建筑、棚屋、哨卡、器物或地点标识，也必须写进 ensure_entity，"
+        "但 kind 必须填 object，用 desc 描写外观与用途，并在 refs 中以 kind=object 引用同名；"
+        "绝不能把地点、建筑或器物当作人物写成 kind=npc，也不得给它们编造 race 或 personality。\n"
         "title、summary、objective、stakes、hint 以及 ensure_entity 中的人物文本"
-        "只能使用简体中文，不得夹带任何英文单词（枚举字段与 refs.kind 除外）。"
+        "只能使用简体中文，不得夹带任何英文单词（枚举字段 ensure_entity.kind、refs.kind 除外）。"
+        "故事面向主角本人叙述，一律用「你」或主角姓名指代主角，禁止在 title、summary、"
+        "objective、stakes、hint 或人物文本中出现「玩家」二字。"
     )
 
 
 EFFECT_OPS_DOC = (
-    "可用效果（effects 数组，最多 8 条，坐标为世界坐标，且必须在玩家 3 格内或省略 x/y 表示脚下/相对）：\n"
-    '{"op":"set_tile","x":..,"y":..,"terrain":"地形名","name":"短名","desc":"描述"}  改一格地形\n'
-    '{"op":"create_object","x":..,"y":..,"kind":"rock|ruin|plant|water|building|ore|item|track|altar",'
-    '"name":"名称","desc":"描述","solid":0或1}\n'
+    f"可用效果（effects 数组，最多 8 条，坐标为世界坐标，且必须在玩家 {MAX_REACH} 格内或省略 x/y 表示脚下/相对；"
+    "x 向东增大、y 向南增大，往北 y 减小、往南 y 增大）：\n"
+    '{"op":"set_tile","x":..,"y":..,"terrain":"地形名","name":"短名","desc":"描述"}  改一格地形。'
+    '注意 cave、building、mountain、forest、lava、water 都是会挡住通行的实心地形；'
+    '要开出人能走进去的坑道口/豁口/入口，地形请用 road、ruins、hill、grass、sand 等可通行地形，'
+    '不要把可通行格设成 cave（cave 是实心岩体，会挡住去路）\n'
+    '{"op":"create_object","x":..,"y":..,"kind":"rock|ruin|plant|water|building|ore|item|track|altar|creature|fire",'
+    '"name":"名称","desc":"描述","solid":true或false（可通行的入口/路标/残迹设false，挡路的石墙/碑设true）}\n'
     '{"op":"destroy_object","id":整数,"desc":"如何被毁"}  摧毁附近物体（id 见【附近物体】）\n'
+    '{"op":"update_object","id":整数,"desc":"变化后的现状","solid":可选true或false}  更新既有物体的外观/现状'
+    '（擦去积雪露出刻痕、打开暗格、推正石头等；id 见【附近物体】）；'
+    '若物体所在格地形本身是 mountain/cave 等实心地形，单改物体（含 solid:false）不会让路可走，'
+    '要清开通道必须同时对那一格调用 set_tile 改成可通行地形\n'
+    '{"op":"move_object","id":整数,"x":..,"y":..,"dx":..,"dy":..}  把附近的物体或生物移到另一格'
+    f'（牵羊、搬箱子、推车等；目标格必须可通行且距玩家≤{MAX_REACH}）\n'
     '{"op":"create_npc","x":..,"y":..,"name":"人名","race":"民族","role":"身份",'
     '"personality":"性格","appearance":"外貌"}\n'
     '{"op":"move_player","dx":..,"dy":..}  或绝对 x/y；必须可通行\n'
     '{"op":"damage_player","amount":1-50}{"op":"heal_player","amount":1-50}\n'
     '{"op":"damage_npc","npc":"名字","amount":1-50}{"op":"heal_npc","npc":"名字","amount":1-50}\n'
-    '{"op":"grant","item":"物品名","qty":1-20}  放入玩家背包\n'
-    '{"op":"set_npc","name":"名字","hostile":0或1,"mood":"情绪","status":"处境",'
-    '"anger":0-100,"morale":0-100,"hp":整数,"relation_value":-5到5,"relation_kind":"死敌|相识|盟友",'
-    '"note":"原因"}  改变某人的态度/伤势（用于安抚、威吓、治疗）\n'
+    '{"op":"grant","item":"物品名","qty":1-20}  只改变玩家自己的背包；qty 为负数（如 -2）表示从玩家背包交出/消耗该物品。'
+    '物品名写「金币」「铜钱」「银两」等纯货币时，直接增减玩家的金币栏而不是放进背包；金币不足时负 qty 会被拒绝。'
+    '把物品送给 NPC 时只需用负数扣掉玩家背包并另写 event/relation，不要把同一物品再用正数加回玩家\n'
+    '{"op":"set_npc","name":"名字","hostile":0或1,"mood":"情绪","status":"不超过24字的当前处境",'
+    '"anger":0-100,"morale":0-100,"hunger":0-100,"fatigue":0-100,"hp":整数,'
+    '"relation_value":-5到5,"relation_kind":"死敌|相识|盟友","note":"本次变化的原因或经过"}  '
+    '改变某人的处境/情绪/需求/伤势；处境变化时 status 与 note 一并填写\n'
     '{"op":"set_weather","text":"天气"}\n'
-    '{"op":"event","kind":"discovery|conflict|magic|economy|weather","text":"发生了什么"}\n'
+    '{"op":"event","kind":"discovery|conflict|magic|economy|weather","text":"发生了什么"}'
+    '（只能记录本次动作真实造成的结果；不要写入时间跳跃、过了多年/百年、季节轮转百次这类未真实推进的时间线）\n'
+    '{"op":"complete_quest","text":"如何完成的（可选）"}  仅当玩家本次行动真正完成了当前任务目标时调用，'
+    '用于把当前任务标记为完成\n'
     '{"op":"memory","npc":"名字","kind":"fact|promise|grudge|debt|goal","about":"人或地","text":"记住的事"}\n'
-    '{"op":"relation","a_kind":"npc|nation","a_name":"..","b_kind":"npc|nation","b_name":"..",'
-    '"kind":"盟友|敌对|债主|亲属|师徒","value":-5到5,"note":"原因"}\n'
+    '{"op":"relation","a_kind":"npc|nation|player","a_name":"..","b_kind":"npc|nation|player","b_name":"..",'
+    '"kind":"盟友|敌对|债主|亲属|师徒","value":-5到5,"note":"原因"}  与玩家的关系把 player 作为一端即可\n'
     "以下效果会改变**游戏程序本身**（世界级能力，慎用，必须有剧情依据）：\n"
     '{"op":"rule","key":"规则名","value":值,"reason":"为什么世界规则变了"}\n'
     '{"op":"hook","hook":"钩子名","expr":"lambda ctx: ...","reason":"..."}\n'
     '{"op":"code","source":"python 代码","reason":"..."}  用沙箱代码修改游戏行为\n'
+)
+
+DYNAMIC_RULE_DOC = (
+    "\n【动态规则 define_rule（现场写仿真代码，让规则从此自动生效）】\n"
+    "用途：玩家要求某种持续/反复自动发生的效果（每走一步得金币、走过雪地就融化成草地、"
+    "交谈后对方好感上升、每小时恢复生命、每次动作后触发某事等）时，用 define_rule 提交 "
+    "name（规则名）、trigger（move=成功移动后 / tick=时间推进后 / talk=对话结束后 / action=自由动作生效后）、"
+    "description（中文说明）、code（沙箱代码）、reason。\n"
+    "code 必须定义 def rule(ctx): 并 return 效果字典列表（最多4条）；只读 ctx，由引擎校验并执行。\n"
+    "ctx 字段：ctx['event']触发名；ctx['tick']总小时；ctx['day']、ctx['hour']；"
+    "ctx['player']{name,x,y,hp,hp_max,level,gold,inventory}；"
+    "ctx['tile']{terrain,name,desc}；"
+    "ctx['near_npcs']=[{name,role,mood,status,hp,x,y,relation}]；"
+    "ctx['near_objects']=[{id,name,kind,x,y,solid}]；"
+    "tick 事件有 ctx['hours']；move 事件有 ctx['from_x'],ctx['from_y']；"
+    "talk 事件有 ctx['npc']{name,role,mood,status,relation}、ctx['line']、ctx['reply']；"
+    "action 事件有 ctx['intent']。\n"
+    "规则可返回的效果 op（仅这些）：grant、damage_player、heal_player、damage_npc、heal_npc、"
+    "set_npc、relation、memory、set_weather、event、create_object、update_object、destroy_object、"
+    "set_tile、move_object；字段同效果文档。不能返回 rule/hook/code，不能改时间，不能改玩家位置。\n"
+    "沙箱限制：允许赋值/if/for/def/return；禁止 import、while、class、try、raise、.append()；"
+    "列表请用 out = out + [x] 或直接 return [ {...}, {...} ]。\n"
+    "示例1（每走一步获得1枚金币）：\n"
+    '  def rule(ctx):\n      return [{"op": "grant", "item": "金币", "qty": 1}]\n'
+    "示例2（走到雪地时把脚下雪融成草地）：\n"
+    "  def rule(ctx):\n"
+    "      t = ctx['tile']\n"
+    "      if t['terrain'] == 'snow':\n"
+    "          return [{\"op\": \"set_tile\", \"x\": ctx['player']['x'], \"y\": ctx['player']['y'], "
+    "\"terrain\": \"grass\", \"name\": \"融雪草地\", \"desc\": \"积雪化开，露出青草\"}]\n"
+    "      return []\n"
+    "示例3（每次交谈后对方心情变好、好感+5）：\n"
+    "  def rule(ctx):\n"
+    "      n = ctx['npc']\n"
+    "      p = ctx['player']\n"
+    "      return [\n"
+    "          {\"op\": \"set_npc\", \"name\": n['name'], \"mood\": \"开心\", "
+    "\"status\": \"心情愉快\", \"note\": \"被你的话语打动\"},\n"
+    "          {\"op\": \"relation\", \"a_kind\": \"npc\", \"a_name\": n['name'], "
+    "\"b_kind\": \"player\", \"b_name\": p['name'], \"kind\": \"盟友\", \"value\": 5, "
+    "\"note\": \"被你的话语打动\"},\n"
+    "      ]\n"
+    "某个持续规则不再需要时用 remove_rule(name=规则名) 解除；同名 define_rule 会覆盖旧规则。\n"
 )
 
 RULE_DOC = (
@@ -500,18 +651,61 @@ def action_task(seed: int, intent: str, player_brief: str, scene: str, inventory
         "要求：\n"
         "1) 先判断可行性：物理上不可能（如凭空飞行、隔空取物、穿越到现实世界）时，"
         "不要调用效果工具，只在回复正文里用一两句话说明为什么做不到。\n"
-        f"2) 可行时，用提供的工具并行表达结果（改地形/生成或摧毁物体/生成人物/移动/物品/事件/规则或代码补丁等），"
+        f"2) 可行时，用提供的工具并行表达结果（改地形/生成或摧毁/移动物体/生成人物/移动玩家/物品/事件/规则或代码补丁等），"
         f"并给出第二人称叙事正文（40-100字）；用 set_cost_hours 声明本次动作耗时（>=0，<={max_hours}）。"
-        "不要只写空话不做效果。\n"
-        "3) 若这是一个值得反复使用的通用动作，用 register_action 登记（同时给出本次效果工具）。\n"
-        "4) 若玩家表达的是改变世界规则的意愿，才使用 apply_rule 或 apply_code，并给出理由；"
-        "沙箱代码的限制见 apply_code 工具说明。\n"
+        "不要只写空话不做效果；叙事里声称发生的移动、出现、获得、交出、摧毁、完成任务，都必须有对应的效果工具调用。"
+        f"真实时间只会推进 {max_hours} 小时以内：不得在叙事或 event 里声称时间跳跃、一觉过了多年/百年/万年、"
+        "季节轮转百次或穿越到未来；做不到的时间流逝就直接说明做不到，不要用虚假事件伪造时间线。"
+        "叙事与工具调用必须一致：不得一边在正文里说天地法则/世界规则没有被改写，"
+        "一边又调用 apply_rule/apply_code 真正改写规则；若法则并未改写就不要调用它们，"
+        "若调用了就必须如实叙述法则已经改写。\n"
+        "2.1) 坐标方向：x 向东增大、y 向南增大；往北 y 减小、往南 y 增大。"
+        f"效果坐标必须与叙事里的方位一致，且都在玩家 {MAX_REACH} 格内"
+        f"（相对偏移 dx/dy 范围 -{MAX_REACH}..{MAX_REACH}）；"
+        "手里拿着的东西/走失的动物等既有物体用 move_object 移动，不要凭空再生成一只；"
+        "相反，想在附近变出原场景里没有的新物件（如界石、铁钎、碎石堆），必须用 create_object，"
+        "不能把远处的既有物体 move_object 挪过来充数。\n"
+        "2.1.1) 清理堵住的豁口/入口/坑道/岩壁时，必须用 set_tile 把真正挡路的那一格"
+        "（见【阻挡方向】的坐标与【附近物体】所在坐标）改成可通行地形"
+        "（road、ruins、hill、grass 等，不要用会阻挡通行的 cave）；"
+        "若挡路物体所在格本身是 mountain/cave 等实心地形，单靠 update_object(solid:false) "
+        "仍然走不过去，必须对同一坐标调用 set_tile 改成可通行地形。"
+        "若要清出一条能走到某处的通路，必须把从玩家所在格到目标方向之间连续挡路的每一格"
+        "都分别调用 set_tile 清成可通行地形；只清一格、或清在别处而中间还隔着岩壁，都不算通路，"
+        "叙事里也不能说「清出一条可通行的路」。"
+        "不要用 update_object 把旁边无关的工具、石头等物体改写成碎石堆或别的东西来冒充通路已清开；"
+        "update_object 只能描述该物体自身真实的状态变化，保持其名称与身份一致。\n"
+        "2.2) 背包与物品状态必须真实变化：把地上的物品收进背包/拿走，用 grant（正 qty，物品名照抄）"
+        "并用 destroy_object 清掉原地旧物；把背包里的某物消耗、交出、加工或转化成新物品（如把受潮的盐烘干、"
+        "把生肉烤熟、把材料做成工具），必须用 grant 负数扣掉旧物品并用 grant 正数放入新物品（物品名与背包里的"
+        "原名一致；例如把 X 变成 Y 要同时调用两次 world_misc：{op:'grant',item:'X',qty:-1} 与 "
+        "{op:'grant',item:'Y',qty:1}，只给 Y 不扣 X 是错误，旧物会留在背包里）；只是移动位置用 move_object。"
+        "把物品送给 NPC 时只用负数扣减玩家背包即可，不要再给同一物品加正数，也不要指望 world_misc 的 "
+        "name/npc 字段能把物品转进 NPC 背包（NPC 没有背包）。"
+        "绝不能只 create_object + event 就宣称某物已经收走、烘干或变了样。\n"
+        "2.3) 叙事正文即使调用了工具也必须写满 40-100 字，不得留空或只写「你照做了」；"
+        "没有对应效果的变化不要在叙事里写成已经发生。\n"
+        "3) 若这是一个值得反复使用的通用动作，用 register_action 登记（同时给出本次效果工具）；"
+        "一次性动作（第一次发现/取出/加工某物、交付任务物品）不要登记。\n"
+        "4) 改变世界运作方式时：只调内置数值旋钮（饥饿/疲惫速率、移动耗时、伤害倍率、"
+        "禁词、额外可通行地形等）用 apply_rule；玩家想要任意新的持续效果（每走一步掉金币、"
+        "脚下雪融化、对话后好感变化、每小时回血、每次动作触发某事等）优先用 define_rule "
+        "现场写动态规则；不再需要的动态规则用 remove_rule 解除。只有动态规则表达不了、"
+        "确实需要改动引擎内部钩子时才用 apply_code。任何规则改写都必须给出理由，且叙事必须"
+        "如实描述实际结果。\n"
+        + DYNAMIC_RULE_DOC +
+        "4.1) 编写动态规则时如果玩家要求本身不可能（例如让时间倒流、回到过去、凭空改写已发生"
+        "的事），不要注册虚假规则；动态规则只能改变未来事件的结果，不能篡改已经流逝的时间。\n"
         "5) 所有自然语言字段（name/title/desc/detail/text/status/note/reason 等）"
         "和叙事正文只能使用简体中文，不得夹带任何英文单词、英文标识符或英文状态名；"
         "register_action.name 是唯一例外，可用英文或拼音短名。\n"
-        "6) 叙事正文只写玩家能直接看到、听到或感受到的故事画面与结果，"
+        "6) 叙事正文只写玩家能直接看到、听到或感受到的故事画面与结果，直接从动作和结果写起；"
         "不要输出分析过程、可行性判断、规则说明、注释、Markdown 标记（如 **、#、```）、"
-        "清单或向系统/玩家征求确认的元话语；不可行时直接用一句符合世界口吻的话说明失败原因。"
+        "清单或向系统/玩家征求确认的元话语；也不要写「我先来确认一下」「让我看看」「我需要判断」"
+        "「我先处理这次行动的各个效果」「让某人带路，同时移动玩家并生成某物」这类思考、计划或"
+        "调用效果工具的过程；叙事正文只写玩家最终看到、听到和经历的结果，用第二人称「你」，"
+        "不得出现「玩家」二字、坐标或 dx/dy 偏移、修正方案/重新审视之类的分析文字。"
+        "不可行时直接用一句符合世界口吻的话说明失败原因。"
     )
 
 
@@ -524,6 +718,11 @@ def narrate_task(seed: int, world_brief: str, facts: str) -> str:
         "硬性要求：只能使用简体中文，不得夹带任何英文单词、英文标识符或英文状态名；"
         "每条 text 20-50 字。对每条事实调用一次 narrate_fact，"
         "fact_id 填行首编号，text 填编年史记录。\n"
+        "纪年要求：事实行首的「第X天HH时」只是当前纪元内的第几天，绝不能把天数当成公元年份；"
+        "若写年份只能写世界背景中纪元名加「元年」，或直接省略年份，"
+        "严禁自编「〈纪元〉九年」这类与天数冲突的年份。\n"
+        "事实里的内部编号、层级、ID 只是系统字段，不得写进正文（例如不要写「编号十五」"
+        "「编号十八」或任何编号）；只用人物、地点与动作本身来叙述。\n"
         f"世界背景：{world_brief}\n"
         f"事实：\n{facts}"
     )
@@ -617,6 +816,12 @@ _FACT_FIELD_ZH = {
     "killer": "凶手", "victim": "死者", "victim_id": "死者编号", "lod": "层级",
     "attacker": "攻击者", "relation": "关系", "stance": "态度",
 }
+# Database primary keys / engine bookkeeping never belong in narratable prose;
+# dumping them as "编号=15" made the narrator write "编号十五，神志渐清".
+_FACT_INTERNAL_FIELDS = frozenset({
+    "actor_id", "target_id", "victim_id", "killer_id", "attacker_id",
+    "npc_id", "object_id", "node_id", "world_id", "lod",
+})
 _RELATION_VALUE_ZH = {
     "friend": "朋友", "rival": "仇敌", "stranger": "陌生人",
     "ally": "盟友", "hostile": "敌对", "neutral": "中立",
@@ -687,16 +892,20 @@ def fact_to_chinese(ev: Dict[str, Any]) -> str:
     action = str(data.get("action") or ev.get("kind") or "事件")
     parts: List[str] = []
     for key, value in data.items():
-        if key == "action" or value in (None, "", [], {}):
+        if key == "action" or key in _FACT_INTERNAL_FIELDS or value in (None, "", [], {}):
             continue
-        label = _FACT_FIELD_ZH.get(key, key)
+        label = _FACT_FIELD_ZH.get(key, "细节")
         if key == "cause":
             value = _CAUSE_ZH.get(str(value), str(value))
         elif key == "terrain":
             value = TERRAIN.get(str(value), ("", "", "野外"))[2]
-        elif key == "actor":
-            value = str(value)
-        parts.append(f"{label}={value}")
+        elif key == "stance":
+            value = _STANCE_ZH.get(str(value), str(value))
+        elif key == "relation":
+            value = _RELATION_VALUE_ZH.get(str(value), str(value))
+        elif isinstance(value, str):
+            value = _ACTION_ZH.get(value, _CAUSE_ZH.get(value, value))
+        parts.append(f"{label} {value}")
     body = act = _ACTION_ZH.get(action, "事件")
     if parts:
         body = act + "：" + "，".join(parts)
@@ -729,10 +938,12 @@ _LEGACY_DIALOGUE_HINT = (
 )
 
 _LEGACY_STORY_HINT = (
-    '{"title":"任务名(4-10字)","summary":"任务背景(40-80字)","objective":"玩家要做什么(20-40字)",'
+    '{"title":"任务名(4-10字)","summary":"任务背景(40-80字)","objective":"你要做什么(20-40字)",'
     '"stakes":"失败后果(15-30字)","hint":"去哪找线索(15-30字)",'
     '"refs":[{"kind":"npc|nation|object|place|zone|chunk","name":"..."}],'
-    '"ensure_entity":[{"name":"新人物名","race":"民族","role":"身份","personality":"性格","appearance":"外貌","dx":0,"dy":1}]}'
+    '"ensure_entity":[{"kind":"npc或object","name":"新人物或建筑器物名","race":"仅npc：民族",'
+    '"role":"身份","personality":"仅npc：性格","appearance":"仅npc：外貌",'
+    '"desc":"仅object：外观与用途","dx":0,"dy":1}]}'
 )
 
 

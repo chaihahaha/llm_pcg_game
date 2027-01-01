@@ -70,6 +70,7 @@ KIND_ALIASES: Dict[str, str] = {
     "altar": ["altar", "shrine", "祭坛", "神龛"],
     "creature": ["creature", "beast", "monster", "生物", "野兽"],
     "track": ["track", "trail", "痕迹", "足迹"],
+    "fire": ["fire", "flame", "bonfire", "campfire", "火堆", "篝火", "火焰", "炉火"],
 }
 
 

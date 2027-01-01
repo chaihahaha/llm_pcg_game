@@ -18,6 +18,7 @@ to the database.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,7 +30,7 @@ from .genres import (GLOSSARY_ADD_LIMIT, MAX_GLOSSARY, MAX_MEANING_CHARS, clean_
                      looks_like_terrain_labels, normalize_glossary)
 from .llm import LLMClient, ToolsUnsupported, parse_json_loose
 from .rng import hash_int, hash_unit
-from .sim import Simulator, mood_label, normalize_mood, sim_digest
+from .sim import COND_SLEEPING, Simulator, mood_label, normalize_mood, sim_digest
 from .terrain import is_solid, normalize, normalize_kind
 from .tokens import estimate_tokens
 from .toolbox import ensure_toolbox, llm_supports_tools, tools_for_task
@@ -44,6 +45,117 @@ _DAY_REF_RE = re.compile(r"第\s*(\d{1,4})\s*[天日]")
 def _latest_mentioned_day(text: str) -> int:
     """Largest explicit "第N天/日" mentioned in an event, or 0."""
     return max((int(m.group(1)) for m in _DAY_REF_RE.finditer(text)), default=0)
+
+
+_PLAYER_GIFT_WORDS = (
+    "交给", "递给", "送给", "塞给", "赠给", "转交", "交付", "给予",
+    "收下", "接过", "拿到", "获得", "收进", "揣进", "塞进", "放入玩家",
+)
+
+
+def _merge_origin_desc(new_desc: str, prev: str, max_new: int = 120,
+                       max_prev: int = 60) -> str:
+    """Append one baseline only; never nest "原为" chains inside "原为"."""
+    new = clean_world_text(str(new_desc or "")).strip()
+    if not new:
+        return ""
+    if "（原为：" in new:
+        return new[:200]
+    raw_prev = str(prev or "").strip()
+    if "（原为：" in raw_prev:
+        # Keep the earliest recorded baseline (also heals old nested chains).
+        base = raw_prev.rsplit("（原为：", 1)[1].rstrip("）").strip()
+    else:
+        base = raw_prev
+    if not base or base == new:
+        return new[:200]
+    return f"{new[:max_new]}（原为：{base[:max_prev]}）"
+
+
+def _fabricated_player_gift(text: str, player_name: str = "") -> bool:
+    """True when evolution prose hands an item to the player behind their back.
+
+    World evolution may describe NPCs reacting to completed player actions, but
+    the engine has no way to actually transfer an item from an evolution delta:
+    a line like "赵残将半枚锈铁驿符交给旅人" leaves a phantom quest token in the
+    story/status while the player's inventory never changes.  Require the
+    prose to mention the player (name/你/玩家) plus a hand-over verb.
+    """
+    raw = str(text or "")
+    if not raw:
+        return False
+    names = ["你", "玩家"]
+    if player_name:
+        names.append(player_name)
+    if not any(n and n in raw for n in names):
+        return False
+    return any(w in raw for w in _PLAYER_GIFT_WORDS)
+
+
+_EVENT_STRIP_RE = re.compile(r"[\s，。；：、！？\"'“”‘’（）()\[\]【】《》<>—\-…,.;:!?]+")
+
+
+def _event_core(text: str) -> str:
+    return _EVENT_STRIP_RE.sub("", str(text or ""))
+
+
+_NPC_ACTIVE_WORDS = (
+    "监视", "警戒", "巡逻", "站岗", "放哨", "搜寻", "寻找", "赶路", "前往",
+    "走向", "跑去", "奔跑", "搬运", "押送", "采割", "采集", "觅食", "作战",
+    "搏斗", "追赶", "逃走", "交谈", "询问", "呼喊", "生火", "挖", "拖着",
+    "背着", "捆", "拖拽", "劈柴", "离开", "告别", "启程", "动身", "出发",
+    "北上", "南下", "离去", "远行", "讨活路", "走了",
+)
+_NPC_SLEEP_WORDS = ("昏睡", "昏倒", "沉睡", "熟睡", "昏厥", "昏迷", "睡着", "歇息", "休息")
+# A status/note saying someone has left or set out is only truthful when the
+# same change actually repositions them; otherwise the visible "已离开……" NPC
+# is still standing on the old tile and can be talked to.
+_NPC_DEPART_RE = re.compile(
+    r"离开|启程|动身|出发|北上|南下|离去|远行|迁走|搬走|走了|讨活路")
+
+
+def _npc_is_sleeping(npc: dict) -> bool:
+    sim = (npc.get("state") or {}).get("sim")
+    if not isinstance(sim, dict):
+        return False
+    return str(sim.get("condition") or "") == COND_SLEEPING
+
+
+def _active_while_sleeping(text: str, sleeping_names: List[str]) -> bool:
+    """True when prose has a currently sleeping NPC acting out an active verb.
+
+    The deterministic substrate sets ``condition=sleeping`` after a collapse,
+    but zone/chunk evolution kept writing the same person as watching tax
+    posts or foraging.  Text mentioning them in a resting context is fine.
+    """
+    raw = str(text or "")
+    if not raw or not sleeping_names:
+        return False
+    if any(n and n in raw for n in sleeping_names):
+        if any(w in raw for w in _NPC_SLEEP_WORDS):
+            return False
+        if any(w in raw for w in _NPC_ACTIVE_WORDS):
+            return True
+    return False
+
+
+def _similar_event_text(a: str, b: str) -> bool:
+    """True when two evolution events describe the same beat in other words.
+
+    The chunk scope advances every few hours and kept re-emitting the exact
+    same state ("蒋冻指喝完热麦粥后继续觅食……" / the wall peeling again) as
+    fresh events on later ticks.  Exact text dedup only matched the same tick.
+    """
+    ca, cb = _event_core(a), _event_core(b)
+    if not ca or not cb:
+        return False
+    if ca == cb:
+        return True
+    if len(ca) >= 8 and len(cb) >= 8 and (ca in cb or cb in ca):
+        return True
+    if min(len(ca), len(cb)) < 8:
+        return False
+    return difflib.SequenceMatcher(None, ca, cb).ratio() >= 0.72
 
 
 _MAX_TOKEN_TASKS = 3600
@@ -130,6 +242,37 @@ class EvolutionEngine:
             self.rules.record_failure(text)
         elif self.logger:
             self.logger.warning("evolution rejected: %s", text)
+
+    def _player_name(self) -> str:
+        try:
+            row = self.store.conn.execute(
+                "SELECT name FROM player WHERE world_id=? LIMIT 1",
+                (self.world_id,)).fetchone()
+            if row is not None:
+                name = row["name"] if hasattr(row, "keys") else row[0]
+                if name:
+                    return str(name)
+        except Exception:  # noqa: BLE001 - player row is best-effort
+            pass
+        return ""
+
+    def _sleeping_npc_names(self) -> List[str]:
+        names: List[str] = []
+        try:
+            rows = self.store.conn.execute(
+                "SELECT name, state_json FROM npcs WHERE world_id=? AND alive=1",
+                (self.world_id,)).fetchall()
+            for row in rows:
+                try:
+                    state = json.loads(row["state_json"] or "{}")
+                except Exception:  # noqa: BLE001
+                    continue
+                sim = state.get("sim") if isinstance(state, dict) else None
+                if isinstance(sim, dict) and str(sim.get("condition") or "") == COND_SLEEPING:
+                    names.append(str(row["name"]))
+        except Exception:  # noqa: BLE001 - guard is best-effort
+            return []
+        return names
 
     # ------------------------------------------------------------------ tick
     def tick(self) -> int:
@@ -248,10 +391,38 @@ class EvolutionEngine:
         local_digest = prompts.digest_events(
             self.store.recent_events(self.world_id, lods=[lod], node_ids=[node["id"]],
                                      limit=self.max_local_events), self.max_local_events)
+        player_digest = ""
+        if lod == LOD_CHUNK:
+            try:
+                cx = int(node.get("x", 0)) + int(node.get("w", 16)) // 2
+                cy = int(node.get("y", 0)) + int(node.get("h", 16)) // 2
+                r = max(int(node.get("w", 16)), int(node.get("h", 16))) // 2 + 1
+                rows = self.store.events_for_player(
+                    self.world_id, cx, cy, r,
+                    limit=max(self.max_local_events * 2, 40))
+                # rows are newest-first: keep the 6 most recent actions, then
+                # present them oldest->newest.  Reversing the whole window and
+                # slicing kept the OLDEST six, so a fresh deed (picking up the
+                # salt bag) was silently dropped once the player had >6 actions.
+                acts = [e for e in rows
+                        if str(e.get("kind") or "") == "action"
+                        and e.get("summary") and e.get("tick", 0) <= tick][:6]
+                player_digest = prompts.digest_events(list(reversed(acts)), 6)
+            except Exception:  # noqa: BLE001 - context gathering is best-effort
+                player_digest = ""
         higher_digest = self._higher_digest(lod, node)
         neighbor_digest = self._neighbor_digest(lod, node)
 
         allow_tiles = lod == LOD_CHUNK
+        active_quest = ""
+        try:
+            quest = self.store.current_story(self.world_id)
+            if quest:
+                qd = quest.get("data") or {}
+                active_quest = (f"「{quest.get('title', '')}」"
+                                f"{qd.get('objective') or quest.get('summary') or ''}")[:180]
+        except Exception:  # noqa: BLE001 - quest context is best-effort
+            active_quest = ""
         task = f"evolve_{LOD_NAMES[lod]}"
         seed = hash_int("evolve", self.world_id, node["id"], tick, mod=2 ** 31)
         text = prompts.evolve_task(LOD_NAMES[lod], seed, scope_desc, local_digest,
@@ -259,7 +430,9 @@ class EvolutionEngine:
                                    elapsed_hours=elapsed_hours,
                                    period_hours=self.schedule[lod],
                                    bbox=(node["x"], node["y"], node["w"], node["h"]),
-                                   scope_history=str((node.get("data") or {}).get("history", ""))[:400])
+                                   scope_history=str((node.get("data") or {}).get("history", ""))[:400],
+                                   player_digest=player_digest,
+                                   active_quest=active_quest)
         if self.rules is not None:
             bias = str(self.rules.get("evolution_bias", "") or "")
             hooked = self.rules.call("evolve_bias", {"lod": lod, "name": node.get("name", "")},
@@ -375,6 +548,17 @@ class EvolutionEngine:
         elif lod == LOD_ZONE:
             bits.append("危险：" + "、".join(data.get("hazards", [])[:3]))
             bits.append("地物：" + "、".join(f.get("name", "") for f in data.get("features", [])[:3]))
+            try:
+                cx = int(node.get("x", 0)) + int(node.get("w", 64)) // 2
+                cy = int(node.get("y", 0)) + int(node.get("h", 64)) // 2
+                rad = max(int(node.get("w", 64)), int(node.get("h", 64))) // 2
+                z_npcs = [n for n in self.store.npcs_near(self.world_id, cx, cy, rad, limit=12)
+                          if self._in_scope(node, n.get("x", -1), n.get("y", -1))]
+                if z_npcs:
+                    bits.append("NPC现状：" + "；".join(
+                        self._npc_line(n)[:150] for n in z_npcs[:8]))
+            except Exception:  # noqa: BLE001 - context enrichment is best-effort
+                pass
         else:
             bits.append(f"天气：{data.get('weather','')}")
             bits.append("地物：" + "、".join(f.get("name", "") for f in data.get("features", [])[:3]))
@@ -436,13 +620,19 @@ class EvolutionEngine:
     def _neighbor_digest(self, lod: int, node: dict) -> str:
         if lod == LOD_CHUNK:
             cx, cy = node["x"], node["y"]
-            objs = self.store.objects_near(self.world_id, cx + 8, cy + 8, 12, self.max_neighbors,
-                                           alive_only=False)
-            # prefer the ones actually inside this chunk
-            inside = [o for o in objs if cx <= o["x"] < cx + 16 and cy <= o["y"] < cy + 16]
-            others = [o for o in objs if o not in inside]
-            picks = (inside[: self.max_neighbors] + others[: max(0, self.max_neighbors - len(inside))])
-            npcs = self.store.npcs_near(self.world_id, cx + 8, cy + 8, 12, limit=6)
+            cw, ch = int(node.get("w", 16)), int(node.get("h", 16))
+            objs = self.store.objects_near(self.world_id, cx + cw // 2, cy + ch // 2, 12,
+                                           self.max_neighbors, alive_only=False)
+            # Only show objects whose #id can actually be edited by this chunk;
+            # neighbouring chunks' objects were listed with ids before and the
+            # model kept trying to mutate them, only to be rejected as out of
+            # scope.  Out-of-scope neighbours stay hidden (their own chunk
+            # evolves them).
+            picks = [o for o in objs
+                     if cx <= o["x"] < cx + cw and cy <= o["y"] < cy + ch][:self.max_neighbors]
+            npcs = [n for n in self.store.npcs_near(
+                self.world_id, cx + cw // 2, cy + ch // 2, 12, limit=6)
+                if cx <= n["x"] < cx + cw and cy <= n["y"] < cy + ch]
             parts = []
             if picks:
                 # destroyed things are shown as ruins so the model stops
@@ -549,15 +739,38 @@ class EvolutionEngine:
         center_x = node["x"] + (node["w"] // 2)
         center_y = node["y"] + (node["h"] // 2)
         events = []
+        pname = self._player_name()
+        sleeping_names = self._sleeping_npc_names()
         for ev in (data.get("events") or [])[:4]:
             if not isinstance(ev, dict):
                 continue
             cleaned_text = clean_world_text(str(ev.get("text") or "")).strip()[:200]
+            cleaned_text = cleaned_text.replace("玩家", "你")
+            if cleaned_text and _fabricated_player_gift(cleaned_text, pname):
+                self._fail(f"演化事件虚构了向玩家转交物品，已忽略：{cleaned_text[:40]}")
+                continue
+            if cleaned_text and _active_while_sleeping(cleaned_text, sleeping_names):
+                self._fail(f"演化事件让昏睡人物行动，已忽略：{cleaned_text[:40]}")
+                continue
             if cleaned_text:
                 ev_copy = dict(ev)
                 ev_copy["text"] = cleaned_text
                 events.append(ev_copy)
         window_start = max(0, tick - elapsed_hours) if elapsed_hours > 0 else tick
+        recent_texts: List[str] = []
+        try:
+            for old in self.store.recent_events(self.world_id, limit=80, by_tick=True):
+                old_text = str(old.get("summary") or "").strip()
+                if not old_text:
+                    continue
+                try:
+                    old_tick = int(old.get("tick") or 0)
+                except (TypeError, ValueError):
+                    old_tick = tick
+                if abs(old_tick - tick) <= 72:
+                    recent_texts.append(old_text)
+        except Exception:  # noqa: BLE001 - dedup must never break evolution
+            recent_texts = []
         for i, ev in enumerate(events):
             # A catch-up covers many hours: spread its events across the window
             # instead of stamping them all at the same instant, otherwise the
@@ -582,8 +795,11 @@ class EvolutionEngine:
             kind = str(ev.get("kind") or "event")[:20]
             if self.store.has_event_text(self.world_id, ev_tick, text):
                 continue  # neighbouring chunks can report the same event verbatim
+            if any(_similar_event_text(text, old) for old in recent_texts):
+                continue  # same beat re-reported on a later tick
             eid = self.store.add_event(self.world_id, ev_tick, lod, node["id"],
                                        center_x, center_y, kind, text[:200])
+            recent_texts.append(text)
             created.append({"id": eid, "tick": ev_tick, "lod": lod, "kind": kind, "summary": text,
                             "x": center_x, "y": center_y, "node_id": node["id"]})
 
@@ -716,6 +932,26 @@ class EvolutionEngine:
                 return
             if not npc.get("alive", 1):
                 return  # the dead do not evolve
+            if not self._in_scope(node, npc["x"], npc["y"]):
+                self._fail(f"人物「{npc['name']}」({npc['x']},{npc['y']}) 超出 "
+                           f"{LOD_NAMES.get(lod, lod)} 范围，已拒绝")
+                return
+            player_text = clean_world_text(
+                f"{ch.get('status', '') or ''} {ch.get('note', '') or ''}")
+            if _fabricated_player_gift(player_text, self._player_name()):
+                self._fail(
+                    f"人物「{npc['name']}」的演化变更虚构了向玩家转交物品，已拒绝")
+                return
+            if _npc_is_sleeping(npc):
+                mv_raw = ch.get("move")
+                wants_move = (isinstance(mv_raw, (list, tuple)) and len(mv_raw) == 2
+                              and (int(mv_raw[0]) or int(mv_raw[1])))
+                active_text = (any(w in player_text for w in _NPC_ACTIVE_WORDS)
+                               and not any(w in player_text for w in _NPC_SLEEP_WORDS))
+                if wants_move or active_text:
+                    self._fail(
+                        f"人物「{npc['name']}」正在昏睡，不能移动或安排行动，已拒绝")
+                    return
             patch: Dict[str, Any] = {}
             if ch.get("hp_delta") is not None:
                 hp = max(0, min(int(npc["hp_max"]), int(npc["hp"]) + int(ch["hp_delta"])))
@@ -736,6 +972,13 @@ class EvolutionEngine:
                 elif self.logger:
                     self.logger.info("rejected reposition of %s by (%d,%d) — too far for one step",
                                      npc["name"], dx, dy)
+            moved = "x" in patch
+            depart_text = clean_world_text(
+                f"{ch.get('status', '') or ''} {ch.get('note', '') or ''}")
+            if _NPC_DEPART_RE.search(depart_text) and not moved:
+                self._fail(
+                    f"人物「{npc['name']}」声称离开/启程却没有实际移动，已拒绝")
+                return
             raw_mood = str(ch.get("mood", "")).strip()
             # models occasionally emit a placeholder ("无", "none") instead of an
             # emotion, or invent labels like "wary_exhausted"; only the enum
@@ -748,6 +991,7 @@ class EvolutionEngine:
                     self._fail(f"人物「{npc['name']}」的心情「{raw_mood[:16]}」不在情绪表内，已忽略")
             state = dict(npc.get("state") or {})
             state_dirty = False
+            new_status = ""
             if ch.get("status"):
                 new_status = clean_world_text(str(ch["status"]))[:24]
                 old_status = str(npc.get("status") or "")
@@ -760,6 +1004,20 @@ class EvolutionEngine:
             if note:
                 state["last"] = note
                 state_dirty = True
+            # Models often write "已亡故/已下葬" into status without an hp_delta,
+            # which left a buried person with alive=1 still walking and talking.
+            death_text = f"{new_status} {note}"
+            dead_markers = ("已亡", "亡故", "身亡", "身故", "已死", "死亡", "气绝",
+                            "断气", "殒命", "去世", "下葬", "已葬", "入土", "尸体",
+                            "尸首", "石冢", "坟墓")
+            alive_words = ("未死", "没死", "将死", "垂死", "濒死", "假死", "未亡")
+            if (any(m in death_text for m in dead_markers)
+                    and not any(w in death_text for w in alive_words)):
+                patch["alive"] = 0
+                patch["hp"] = 0
+            if ch.get("alive") in (0, False, "0") or ch.get("dead") in (1, True, "1"):
+                patch["alive"] = 0
+                patch["hp"] = 0
             if state_dirty:
                 patch["state"] = state
             patch["updated_tick"] = tick
@@ -779,6 +1037,9 @@ class EvolutionEngine:
                 self._fail(f"object #{oid} ({obj['x']},{obj['y']}) 超出 "
                            f"{LOD_NAMES.get(lod, lod)} 范围，已拒绝")
                 return
+            if not obj.get("alive", 1):
+                self._fail(f"object #{oid}「{obj['name']}」已成残迹，忽略后续改动")
+                return
             if ch.get("destroyed"):
                 if obj.get("alive", 1):
                     self.store.destroy_object(
@@ -796,8 +1057,7 @@ class EvolutionEngine:
                     if new_desc:
                         # keep history: a new description is appended, never a rewrite
                         prev = (obj.get("state") or {}).get("last_desc") or obj.get("desc") or ""
-                        patch["desc"] = (new_desc if not prev
-                                         else f"{new_desc[:120]}（原为：{prev[:60]}）")
+                        patch["desc"] = _merge_origin_desc(new_desc, prev)
                 if ch.get("hp") is not None:
                     patch["hp"] = max(0, min(int(obj.get("hp_max") or 0) or 10 ** 6,
                                              int(ch["hp"])))
@@ -814,8 +1074,7 @@ class EvolutionEngine:
             old_data = dict(tile.get("data") or {})
             old_desc = str(tile.get("desc") or old_data.get("detail") or "").strip()
             if desc and old_desc and "原为" not in desc:
-                base_prev = old_desc.split("（原为：")[0]
-                desc = f"{desc[:120]}（原为：{base_prev[:60]}）"
+                desc = _merge_origin_desc(desc, old_desc)
             # the old terrain's detail text must not survive a terrain rewrite;
             # if the model gave neither desc nor detail, keep what was there.
             raw_detail = ch.get("detail", ch.get("desc"))
@@ -837,12 +1096,34 @@ class EvolutionEngine:
             b_kind = str(ch.get("b_kind", "")).strip().lower()
             a_name = str(ch.get("a_name", "")).strip()[:32]
             b_name = str(ch.get("b_name", "")).strip()[:32]
-            if a_kind not in ("nation", "npc") or b_kind not in ("nation", "npc"):
-                self._fail(f"关系端点类型必须是 npc 或 nation（收到 {a_kind or '？'}/{b_kind or '？'}），已拒绝")
+            # The player is a legitimate relation endpoint.  Normalise it to
+            # the same (npc, player-name) shape that dialogue/effects write,
+            # otherwise evolution rejects "旅人→何婶" as a missing NPC.
+            pname = self._player_name() or "旅人"
+            aliases = {n for n in (pname, "旅人", "玩家", "你", "自己") if n}
+
+            def _endpoint(ekind: str, ename: str) -> Tuple[str, str]:
+                if ekind == "player" or (ekind in ("npc", "nation") and ename in aliases):
+                    return "player", pname
+                return ekind, ename
+
+            a_kind, a_name = _endpoint(a_kind, a_name)
+            b_kind, b_name = _endpoint(b_kind, b_name)
+            if a_kind == "player" and b_kind != "player":
+                a_kind, a_name, b_kind, b_name = b_kind, b_name, a_kind, a_name
+            def _rel_exists(rkind: str, rname: str) -> bool:
+                if rkind == "player":
+                    return rname == pname
+                return self._entity_exists(rkind, rname)
+            if (a_kind not in ("nation", "npc") or b_kind not in ("nation", "npc", "player")
+                    or (b_kind == "player" and a_kind == "player")):
+                self._fail(f"关系端点类型必须是 npc、nation 或 player（收到 {a_kind or '？'}/{b_kind or '？'}），已拒绝")
                 return
-            if not self._entity_exists(a_kind, a_name) or not self._entity_exists(b_kind, b_name):
+            if not _rel_exists(a_kind, a_name) or not _rel_exists(b_kind, b_name):
                 self._fail(f"关系 {a_name or '？'}→{b_name or '？'} 被拒：一方并不存在")
                 return
+            if a_kind == "player":
+                a_kind, a_name, b_kind, b_name = b_kind, b_name, a_kind, a_name
             try:
                 if isinstance(ch.get("value"), bool):
                     raise ValueError

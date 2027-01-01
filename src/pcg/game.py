@@ -9,13 +9,13 @@ from __future__ import annotations
 import logging
 import random
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import entities, render
 from .actions import ActionResolver
 from .config import cfg_get
 from .db import CacheStore, Store
-from .effects import EffectContext, apply_program
+from .effects import EffectContext, apply_program, is_failure_line, time_skip_claim
 from .evolution import EvolutionEngine
 from .llm import LLMClient
 from .narrative import Narrator
@@ -102,6 +102,10 @@ class Game:
         self._wire()
         if self.player is None:
             raise ValueError("这个世界还没有玩家数据")
+        # Repair valleys sealed across chunk borders by older worldgen code.
+        carved = self.wm.repair_passable_connectivity((self.player.x, self.player.y))
+        if carved and self.logger:
+            self.logger.warning("world connectivity repaired on load: carved %d tile(s)", carved)
         return world
 
     def check_backend_matches(self) -> None:
@@ -278,6 +282,9 @@ class Game:
             self.narrator.maybe_new_story(self.player, force=True)
             self._show_story()
             return True
+        if cmd in ("complete", "finish"):
+            self._do_complete(" ".join(rest))
+            return True
         if cmd == "journal":
             n = 12
             if rest:
@@ -321,6 +328,55 @@ class Game:
         return True
 
     # --------------------------------------------------------- free-form actions
+    @staticmethod
+    def _program_patches(program: Dict[str, Any]) -> List[dict]:
+        out: List[dict] = []
+        patches = program.get("patches")
+        if isinstance(patches, list):
+            for p in patches:
+                if isinstance(p, dict) and p and p not in out:
+                    out.append(p)
+        single = program.get("patch")
+        if isinstance(single, dict) and single and single not in out:
+            out.append(single)
+        return out
+
+    @staticmethod
+    def _without_model_events(program: Dict[str, Any]) -> Dict[str, Any]:
+        """Patch-bearing actions are narrated by the engine, not by model events."""
+        effects = program.get("effects")
+        if not isinstance(effects, list):
+            return program
+        kept = [e for e in effects
+                if not (isinstance(e, dict)
+                        and str(e.get("op") or "").strip() == "event")]
+        if len(kept) == len(effects):
+            return program
+        out = dict(program)
+        out["effects"] = kept
+        return out
+
+    @staticmethod
+    def _patch_outcome_narrative(applied: Optional[list],
+                                 patch_results: List[Tuple[dict, bool, str]]) -> str:
+        """Authoritative narrative built only from real execution results."""
+        parts: List[str] = []
+        for line in applied or []:
+            text = str(line or "").strip()
+            if text:
+                parts.append(text)
+        for _patch, ok, msg in patch_results:
+            text = str(msg or "").strip()
+            if not text:
+                continue
+            parts.append(text if ok else f"改写未能生效：{text}")
+        if not parts:
+            return "你尝试了一下，但没有成功。"
+        text = "；".join(parts)
+        if not text.endswith(("。", "！", "？")):
+            text += "。"
+        return text
+
     def _do_freeform(self, text: str, allow_replay: bool = True) -> None:
         assert self.player is not None
         text = (text or "").strip()
@@ -342,23 +398,81 @@ class Game:
             print(program.get("narrative") or "你尝试了一下，但做不到。")
             return
         narrative = str(program.get("narrative") or "").strip()
-        if narrative:
-            print(narrative)
-        for line in self.actions.apply(self.player, program):
-            print("  ·", line)
+        if self._program_patches(program):
+            # The engine executes world-rule patches and owns their outcome:
+            # drop model-authored event prose before it can enter history, and
+            # replace the narrative with real _apply_patch results below.
+            program = self._without_model_events(program)
+        applied = self.actions.apply(self.player, program)
+        # If every effect was blocked by the world (e.g. the model tried to
+        # walk onto a solid object instead of clearing it), nothing changed:
+        # feed the real execution error back once and let it revise.
+        if (not replayed and applied
+                and all(is_failure_line(line) for line in applied)):
+            fb = "；".join(str(line).strip("（）") for line in applied)[:400]
+            print("  ⟳ 动作受阻，正在换一种做法…", flush=True)
+            program2 = self.actions.resolve(self.player, text, feedback=fb)
+            if program2.get("feasible", False):
+                if self._program_patches(program2):
+                    program2 = self._without_model_events(program2)
+                applied2 = self.actions.apply(self.player, program2)
+                if (self._program_patches(program2)
+                        or (applied2 and not all(is_failure_line(line)
+                                                 for line in applied2))):
+                    program, applied = program2, applied2
+                    narrative = str(program.get("narrative") or "").strip()
 
-        patches = program.get("patches")
-        if not isinstance(patches, list) or not patches:
-            single = program.get("patch")
-            patches = [single] if isinstance(single, dict) and single else []
+        patches = self._program_patches(program)
+        owned = bool(patches)
+        if not owned and program.get("narrative_auto") and any(
+                is_failure_line(line) for line in applied):
+            if all(is_failure_line(line) for line in applied):
+                narrative = "你尝试了一下，但没有成功。"
+            else:
+                narrative = "你试着做了想做的事，其中有些步骤没能如愿。"
+
+        # Existing dynamic action rules see the world before any new rule
+        # defined by this very action is installed, so a fresh rule cannot
+        # fire on the action that created it.
+        action_rule_lines: List[str] = []
+        if not (applied and all(is_failure_line(line) for line in applied)):
+            action_rule_lines = self._fire_dynamic_rules("action", intent=text)
+
+        patch_results: List[Tuple[dict, bool, str]] = []
         for patch in patches:
-            if isinstance(patch, dict) and patch:
-                self._apply_patch(patch, reason=f"玩家动作：{text}")
+            ok, msg = self._apply_patch(patch, reason=f"玩家动作：{text}", echo=False)
+            patch_results.append((patch, ok, msg))
+        if owned:
+            narrative = self._patch_outcome_narrative(applied, patch_results)
+
+        learned_line = ""
         new_action = program.get("new_action")
         if isinstance(new_action, dict) and new_action.get("effects"):
             ok, name = self.actions.learn(new_action, tick=self.tick(), player=self.player)
             if ok:
-                print(f"※ 学会新动作「{name}」，以后可直接 do {name}")
+                learned_line = f"※ 学会新动作「{name}」，以后可直接 do {name}"
+
+        patch_ok = any(ok for _p, ok, _msg in patch_results)
+        changed = bool(
+            applied and any(not is_failure_line(line) for line in applied)
+        ) or patch_ok
+        if not owned or changed:
+            record_applied = applied
+            if (owned and patch_ok and applied
+                    and all(is_failure_line(line) for line in applied)):
+                record_applied = []
+            self._record_player_action(program, narrative, record_applied)
+
+        if narrative:
+            print(narrative)
+        for line in applied:
+            print("  ·", line)
+        for line in action_rule_lines:
+            print(line)
+        for _patch, ok, msg in patch_results:
+            print(f"※ {msg}" if ok else f"（世界法则改写失败：{msg}）")
+        if learned_line:
+            print(learned_line)
 
         hours = self.actions.program_cost(program)
         if hours > 0:
@@ -367,7 +481,66 @@ class Game:
         if self.player.alive:
             print(self.look())
 
-    def _apply_patch(self, patch: Dict[str, Any], reason: str, source: str = "player") -> None:
+    def _record_player_action(self, program: Dict[str, Any], narrative: str,
+                              applied: Optional[list] = None) -> None:
+        """Persist every successful free-form action into world history.
+
+        Models often skip the explicit ``event`` effect, which left player
+        deeds invisible to the journal, NPC history and evolution prompts —
+        they are the *only* source of truth that the player already did
+        something.  Skip only when the program already emitted its own event,
+        and never log a turn where nothing actually changed (a lone
+        set_cost_hours / rejected tool call, or an effect that failed).
+        """
+        assert self.player is not None
+        narrative = str(narrative or "").strip()
+        if narrative and time_skip_claim(narrative):
+            narrative = "你试着做了一件事，但时间照常流逝，并没有跳到多年以后。"
+        if not narrative or not isinstance(program, dict):
+            return
+        effects = program.get("effects")
+        patches = program.get("patches")
+        if not isinstance(patches, list) or not patches:
+            patches = [program.get("patch")] if program.get("patch") else []
+        has_effects = isinstance(effects, list) and bool(effects)
+        if not (has_effects or patches or program.get("new_action")):
+            return
+        if applied and all(is_failure_line(line) for line in applied):
+            return
+        if isinstance(effects, list) and any(
+                isinstance(e, dict) and str(e.get("op") or "").strip() == "event"
+                for e in effects):
+            return
+        node_id = None
+        try:
+            chunk = self.wm.ensure_node(3, self.player.x, self.player.y)
+            node_id = chunk.get("id") if chunk else None
+        except Exception:  # noqa: BLE001 - history logging must not break a turn
+            node_id = None
+        self.store.add_event(self.world_id, self.tick(), 3, node_id,
+                             self.player.x, self.player.y, "action", narrative[:200])
+        self.store.commit()
+
+    def _do_complete(self, note: str = "") -> None:
+        assert self.player is not None
+        note = (note or "").strip()[:160]
+        node_id = None
+        try:
+            chunk = self.wm.ensure_node(3, self.player.x, self.player.y)
+            node_id = chunk.get("id") if chunk else None
+        except Exception:  # noqa: BLE001
+            node_id = None
+        title = self.narrator.complete_story(note=note, tick=self.tick(),
+                                             x=self.player.x, y=self.player.y,
+                                             node_id=node_id)
+        if not title:
+            print("当前没有进行中的任务。")
+            return
+        print(f"※ 任务完成：「{title}」" + (f"（{note}）" if note else ""))
+        print(self.draw())
+
+    def _apply_patch(self, patch: Dict[str, Any], reason: str,
+                     source: str = "player", echo: bool = True) -> Tuple[bool, str]:
         kind = str(patch.get("kind") or "").strip()
         tick = self.tick()
         if kind == "rule":
@@ -379,14 +552,168 @@ class Game:
         elif kind == "code":
             ok, msg = self.rules.add_code_patch(str(patch.get("source", "")), reason=reason,
                                                 tick=tick, source_tag=source)
+        elif kind == "simrule":
+            ok, msg = self.rules.add_sim_rule(
+                str(patch.get("name", "")), str(patch.get("trigger", "")),
+                str(patch.get("source", "")),
+                description=str(patch.get("description", "")),
+                reason=reason, tick=tick, source_tag=source)
+        elif kind == "remove_simrule":
+            ok, msg = self.rules.remove_sim_rule(str(patch.get("name", "")))
         else:
-            return
-        print(f"※ {msg}" if ok else f"（世界法则改写失败：{msg}）")
+            ok, msg = False, f"未知的规则改写类型：{kind or '（空）'}"
+        if echo:
+            print(f"※ {msg}" if ok else f"（世界法则改写失败：{msg}）")
+        return bool(ok), str(msg)
+
+    def _npc_rule_view(self, npc: dict, pname: str) -> Dict[str, Any]:
+        sim = sim_state(npc)
+        rel_value = 0
+        exact = False
+        try:
+            for rel in self.store.relations_for(
+                    self.world_id, "npc", str(npc.get("name") or ""), limit=12):
+                if rel.get("other_kind") != "player":
+                    continue
+                same = not pname or str(rel.get("other_name") or "") == pname
+                if not same and exact:
+                    continue
+                try:
+                    rel_value = int(rel.get("value") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    rel_value = 0
+                exact = exact or same
+                if exact:
+                    break
+        except Exception:  # noqa: BLE001 - context building must not break a turn
+            rel_value = 0
+        return {
+            "name": str(npc.get("name") or ""),
+            "role": str(npc.get("role") or ""),
+            "race": str(npc.get("race") or ""),
+            "mood": str(npc.get("mood") or ""),
+            "status": str(npc.get("status") or ""),
+            "hp": int(npc.get("hp") or 0),
+            "hp_max": int(npc.get("hp_max") or 0),
+            "hostile": int(npc.get("hostile") or 0),
+            "x": int(npc.get("x") or 0),
+            "y": int(npc.get("y") or 0),
+            "relation": rel_value,
+            "hunger": round(float(sim.get("hunger", 0)), 1),
+            "fatigue": round(float(sim.get("fatigue", 0)), 1),
+            "anger": round(float(sim.get("anger", 0)), 1),
+        }
+
+    def _rule_context(self, trigger: str, **extra) -> Dict[str, Any]:
+        """Snapshot of the world handed to model-written ``rule(ctx)`` code."""
+        assert self.player is not None
+        self.player.refresh()
+        p = self.player.data
+        tick = self.tick()
+        x, y = int(p.get("x") or 0), int(p.get("y") or 0)
+        tile = self.store.get_tile(self.world_id, x, y) or {}
+        state = p.get("state") if isinstance(p.get("state"), dict) else {}
+        inv = entities.normalize_inventory(state.get("inventory"))
+        pname = str(p.get("name") or "")
+        near_npcs = [
+            self._npc_rule_view(npc, pname)
+            for npc in self.store.npcs_near(self.world_id, x, y, 5, limit=12)
+        ]
+        near_objects = []
+        for obj in self.store.objects_near(self.world_id, x, y, 4, limit=10):
+            near_objects.append({
+                "id": int(obj.get("id") or 0),
+                "name": str(obj.get("name") or ""),
+                "kind": str(obj.get("kind") or ""),
+                "x": int(obj.get("x") or 0),
+                "y": int(obj.get("y") or 0),
+                "solid": int(obj.get("solid") or 0),
+                "desc": str(obj.get("desc") or "")[:200],
+            })
+        ctx: Dict[str, Any] = {
+            "event": trigger,
+            "tick": tick,
+            "day": tick // 24 + 1,
+            "hour": tick % 24,
+            "player": {
+                "name": pname,
+                "x": x,
+                "y": y,
+                "hp": int(p.get("hp") or 0),
+                "hp_max": int(p.get("hp_max") or 0),
+                "level": int(p.get("level") or 1),
+                "gold": int(p.get("gold") or 0),
+                "inventory": dict(inv),
+            },
+            "tile": {
+                "terrain": str(tile.get("terrain") or ""),
+                "name": str(tile.get("name") or ""),
+                "desc": str(tile.get("desc") or ""),
+            },
+            "near_npcs": near_npcs,
+            "near_objects": near_objects,
+        }
+        npc_name = str(extra.pop("npc_name", "") or "")
+        if npc_name:
+            npc = self.store.find_npc_by_name(self.world_id, npc_name)
+            if npc:
+                ctx["npc"] = self._npc_rule_view(npc, pname)
+            else:
+                ctx["npc"] = {"name": npc_name, "relation": 0}
+        ctx.update(extra)
+        return ctx
+
+    def _fire_dynamic_rules(self, trigger: str, **extra) -> List[str]:
+        """Run active model-defined rules for one event and apply their effects."""
+        rules = getattr(self, "rules", None)
+        if rules is None or not getattr(rules, "sim_rules", None):
+            return []
+        assert self.player is not None
+        try:
+            ctx = self._rule_context(trigger, **extra)
+            results = rules.run_sim_rules(trigger, ctx)
+        except Exception as exc:  # noqa: BLE001 - rules must never kill the turn
+            if self.logger:
+                self.logger.warning("dynamic rules failed on %s: %s", trigger, exc)
+            return []
+        lines: List[str] = []
+        for res in results or []:
+            if not isinstance(res, dict):
+                continue
+            name = str(res.get("name") or "")
+            err = str(res.get("error") or "").strip()
+            if err:
+                text = err if err.startswith("自定义规则") else f"规则「{name}」：{err}"
+                lines.append(f"  ※ {text}")
+            effects = res.get("effects")
+            if not isinstance(effects, list) or not effects:
+                continue
+            try:
+                ectx = EffectContext(self.store, self.world_id, self.wm, self.rules,
+                                     self.player, tick=self.tick(), narrator=self.narrator,
+                                     actions=self.actions, logger=self.logger)
+                applied = apply_program(ectx, {"effects": effects})
+            except Exception as exc:  # noqa: BLE001
+                applied = [f"规则「{name}」执行失败：{exc}"]
+                if self.logger:
+                    self.logger.warning("dynamic rule %s apply failed: %s", name, exc)
+            finally:
+                self.player.refresh()
+            for line in applied:
+                clean = str(line).strip()
+                if not clean:
+                    continue
+                if clean.startswith("※ "):
+                    clean = clean[2:].strip()
+                if clean.startswith("· "):
+                    clean = clean[2:].strip()
+                lines.append(f"  ※ 规则「{name}」：{clean}")
+        return lines
 
     def _show_actions(self) -> None:
-        rows = self.store.list_actions(self.world_id)
+        rows = self.actions.replayable_actions()
         if not rows:
-            print("还没有学会任何新动作。用 `do <描述>` 尝试你想做的事。")
+            print("还没有学会可重复使用的动作。用 `do <描述>` 尝试你想做的事。")
             return
         print("已学会的动作：")
         for a in rows:
@@ -413,6 +740,7 @@ class Game:
     # -- individual actions
     def _do_move(self, direction: str) -> None:
         assert self.player is not None
+        old_x, old_y = self.player.x, self.player.y
         ok, reason = self.player.move(direction)
         if not ok:
             print(reason)
@@ -420,6 +748,8 @@ class Game:
             return
         self.wm.mark_explored(self.player.x, self.player.y)
         self._apply_on_enter()
+        for line in self._fire_dynamic_rules("move", from_x=old_x, from_y=old_y):
+            print(line)
         self._report_advance(self._move_cost_hours(), mode="local")
         print(self.draw())
         print(self.look())
@@ -465,12 +795,15 @@ class Game:
         if dx == 0 and dy == 0:
             print("你已经在那里了。")
             return
+        old_x, old_y = self.player.x, self.player.y
         ok, reason = self.player.move_to(self.player.x + dx, self.player.y + dy)
         if not ok:
             print(reason)
             return
         self.wm.mark_explored(self.player.x, self.player.y)
         self._apply_on_enter()
+        for line in self._fire_dynamic_rules("move", from_x=old_x, from_y=old_y):
+            print(line)
         self._report_advance(self._move_cost_hours(), mode="local")
         print(self.draw())
         print(self.look())
@@ -535,6 +868,9 @@ class Game:
         if result.get("quest"):
             print(f"※ 新任务「{result['quest']['title']}」："
                   f"{result['quest'].get('data', {}).get('objective', '')}")
+        for line in self._fire_dynamic_rules(
+                "talk", npc_name=npc["name"], line=line, reply=str(result.get("reply") or "")):
+            print(line)
 
     def _do_attack(self, name: str) -> None:
         assert self.player is not None
@@ -639,11 +975,13 @@ class Game:
         assert self.player is not None
         events = self.evolution.advance(hours, self.player.x, self.player.y, mode=mode,
                                         on_scope=self._progress)
+        rule_lines = self._fire_dynamic_rules("tick", hours=hours, mode=mode) if hours > 0 else []
         self._resolve_npc_turn()
         self.save()
         lines: List[str] = []
         if note:
             lines.append(note)
+        lines.extend(rule_lines)
         if events and cfg_get(self.cfg, "narration.enabled", True):
             self.narrator.narrate_pending(limit=int(cfg_get(self.cfg, "narration.batch", 12)))
         for ev in events[:6]:

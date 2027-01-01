@@ -13,15 +13,18 @@ recorded in ``ToolBox.audit`` for tests and harness observability.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import prompts
-from .genres import (GLOSSARY_ADD_LIMIT, MAX_GLOSSARY, MAX_MEANING_CHARS, get_genre,
+from .effects import MAX_REACH, time_skip_claim
+from .genres import (GLOSSARY_ADD_LIMIT, MAX_GLOSSARY, MAX_MEANING_CHARS,
+                     claims_player_handover, get_genre,
                      looks_like_terrain_labels, normalize_glossary)
-from .rules import DEFAULTS, HOOKS, resolve_rule_key
+from .rules import (DEFAULTS, HOOKS, SIM_RULE_OPS, SIM_TRIGGERS, resolve_rule_key)
 from .sandbox import validate_code
 from .sim import MOOD_LABELS
-from .terrain import KIND_ALIASES, TERRAIN
+from .terrain import KIND_ALIASES, TERRAIN, is_solid, normalize
 from .tokens import english_words
 
 
@@ -48,9 +51,27 @@ MOOD_ENUM = list(MOOD_LABELS.values())
 EVENT_KINDS = ["politics", "economy", "magic", "weather", "wildlife",
                "conflict", "discovery", "event"]
 MISC_OPS = ["event", "grant", "set_weather", "damage_player", "heal_player",
-            "damage_npc", "heal_npc", "memory", "relation"]
+            "damage_npc", "heal_npc", "memory", "relation", "complete_quest"]
 REACTION_ACTIONS = ["none", "trade", "attack", "info", "quest"]
 RELATION_KINDS = ["盟友", "敌对", "债主", "亲属", "师徒", "相识", "中立", "世仇", "贸易"]
+
+# Wording that says a tile is meant to be walked through.  Models kept using
+# terrain="cave" for a tunnelled gap / mine-mouth because "洞穴" sounds
+# enterable, but cave is a solid rock terrain in TERRAIN and blocked movement
+# right after the narrative said the gap was open.  Passable ground types
+# (road/ruins/hill/grass...) must be used for openings.
+_PASSAGE_WORDS: Tuple[str, ...] = (
+    "豁口", "缝隙", "通道", "通路", "入口", "坑道", "隧道",
+    "猫腰", "容一人", "可通行", "穿过", "通过", "门洞", "路口", "小径",
+)
+# Wording used when an update_object claims an obstacle was cleared away.
+# On a solid terrain tile that claim is false unless the same program also
+# turns that exact tile into passable terrain with set_tile.
+_CLEAR_PASSAGE_WORDS: Tuple[str, ...] = (
+    "豁口", "缝隙", "通道", "通路", "入口", "坑道", "隧道", "门洞", "路口",
+    "小径", "窄道", "窄口", "猫腰", "容一人", "可通行", "能通行", "穿过", "通过",
+    "清出", "清开", "清理出", "打通", "撬开", "搬开", "推开", "移开", "拆开",
+)
 
 # Natural-language fields of action tools; technical fields (terrain, kind, op,
 # rule key, sandbox source, register_action.name) may stay ASCII.
@@ -58,11 +79,14 @@ _ACTION_TEXT_FIELDS: Dict[str, Tuple[str, ...]] = {
     "set_tile": ("name", "desc", "detail"),
     "create_object": ("name", "desc"),
     "destroy_object": ("desc",),
+    "update_object": ("desc",),
     "create_npc": ("name", "race", "role", "personality", "appearance"),
     "set_npc": ("name", "mood", "status", "note"),
     "world_misc": ("text", "item", "name", "about", "note", "reason"),
     "apply_rule": ("reason",),
     "apply_code": ("reason",),
+    "define_rule": ("description", "reason"),
+    "remove_rule": ("reason",),
     "register_action": ("title", "description"),
 }
 
@@ -191,7 +215,7 @@ def _story_english_leak(args: Dict[str, Any]) -> Tuple[str, str]:
             if not isinstance(ent, dict):
                 continue
             field, word = _first_english_leak(
-                ("name", "race", "role", "personality", "appearance"), ent)
+                ("name", "race", "role", "personality", "appearance", "desc"), ent)
             if field:
                 return f"ensure_entity[{i}].{field}", word
     return "", ""
@@ -215,10 +239,10 @@ def _fn(name: str, description: str, properties: Dict[str, Any],
 
 def _xy_props() -> Dict[str, Any]:
     return {
-        "x": {"type": "integer", "description": "世界坐标 x（距玩家≤3）"},
-        "y": {"type": "integer", "description": "世界坐标 y（距玩家≤3）"},
-        "dx": {"type": "integer", "description": "相对玩家横向偏移 -3..3（与 x/y 二选一）"},
-        "dy": {"type": "integer", "description": "相对玩家纵向偏移 -3..3（与 x/y 二选一）"},
+        "x": {"type": "integer", "description": f"世界坐标 x（向东增大，距玩家≤{MAX_REACH}）"},
+        "y": {"type": "integer", "description": f"世界坐标 y（向南增大，距玩家≤{MAX_REACH}）"},
+        "dx": {"type": "integer", "description": f"相对玩家横向偏移 -{MAX_REACH}..{MAX_REACH}（正东为正，与 x/y 二选一）"},
+        "dy": {"type": "integer", "description": f"相对玩家纵向偏移 -{MAX_REACH}..{MAX_REACH}（正南为正，与 x/y 二选一）"},
     }
 
 
@@ -246,8 +270,25 @@ _reg("create_object", "在玩家附近生成一个物体（竖井口、落石、
       "solid": {"type": "boolean", "description": "是否阻挡通行"}},
      ["kind", "name"])
 
-_reg("destroy_object", "摧毁玩家 3 格内的一个物体（id 见附近物体列表）。",
+_reg("destroy_object", f"摧毁玩家 {MAX_REACH} 格内的一个物体（id 见附近物体列表）。",
      {"id": {"type": "integer"}, "desc": {"type": "string", "description": "被毁后的样子"}},
+     ["id"])
+
+_reg("update_object", f"更新玩家 {MAX_REACH} 格内既有物体的外观或现状（如拨开积雪露出刻痕、打开暗格、把石头推正、熄灭火焰等）。"
+     "若该物体所在格地形是 mountain/cave 等实心地形，单靠本工具（含 solid:false）不能让路通行；"
+     "要清开通道必须同时对同一坐标调用 set_tile 改成 road/ruins/hill/grass 等可通行地形。",
+     {"id": {"type": "integer", "description": "既有物体的 #id（见附近物体列表）"},
+      "desc": {"type": "string", "description": "变化后的具体现状描述（与 solid 至少填一项）"},
+      "solid": {"type": "boolean",
+                "description": "可选：是否阻挡通行（仅当地形本身可通行时设为 false 才能清出通路；实心地形请同时 set_tile）"}},
+     ["id"])
+
+_reg("move_object", f"把玩家 {MAX_REACH} 格内的一个既有物体或生物移到附近另一格（牵羊、搬箱、推车等）。",
+     {"id": {"type": "integer", "description": "既有物体的 #id（见附近物体列表）"},
+      "x": {"type": "integer", "description": f"目标世界坐标 x（距玩家≤{MAX_REACH}，可省略改用 dx）"},
+      "y": {"type": "integer", "description": f"目标世界坐标 y（距玩家≤{MAX_REACH}，可省略改用 dy）"},
+      "dx": {"type": "integer", "description": f"目标格相对玩家位置的横向偏移 -{MAX_REACH}..{MAX_REACH}"},
+      "dy": {"type": "integer", "description": f"目标格相对玩家位置的纵向偏移 -{MAX_REACH}..{MAX_REACH}"}},
      ["id"])
 
 _reg("create_npc", "在玩家附近生成一位新人物。",
@@ -266,7 +307,8 @@ _reg("set_npc", "改变某位人物的态度、情绪、处境、伤势或与玩
      {"name": {"type": "string"},
       "hostile": {"type": "boolean"},
       "mood": {"type": "string", "enum": MOOD_ENUM},
-      "status": {"type": "string"},
+      "status": {"type": "string",
+                 "description": "人物当前的简短处境（不超过24字）；处境变化时必须填"},
       "anger": {"type": "number"},
       "morale": {"type": "number"},
       "hunger": {"type": "number"},
@@ -274,22 +316,24 @@ _reg("set_npc", "改变某位人物的态度、情绪、处境、伤势或与玩
       "hp": {"type": "integer"},
       "relation_value": {"type": "number"},
       "relation_kind": {"type": "string"},
-      "note": {"type": "string"}},
+      "note": {"type": "string",
+               "description": "本次变化的原因或经过"}},
      ["name"])
 
-_reg("world_misc", "其他世界效果：记录事件、给物品、改天气、伤害/治疗、写入记忆或关系。",
+_reg("world_misc", "其他世界效果：记录事件、给物品、改天气、伤害/治疗、写入记忆或关系、完成任务。",
      {"op": {"type": "string", "enum": MISC_OPS},
       "text": {"type": "string"},
       "kind": {"type": "string"},
       "item": {"type": "string"},
-      "qty": {"type": "integer"},
+      "qty": {"type": "integer",
+              "description": "正数只放入玩家背包；负数表示从玩家背包交出或消耗。送给 NPC 时只用负数扣减，不要加回玩家"},
       "npc": {"type": "string"},
       "name": {"type": "string"},
       "amount": {"type": "integer"},
       "about": {"type": "string"},
-      "a_kind": {"type": "string", "enum": ["npc", "nation"]},
+      "a_kind": {"type": "string", "enum": ["npc", "nation", "player"]},
       "a_name": {"type": "string"},
-      "b_kind": {"type": "string", "enum": ["npc", "nation"]},
+      "b_kind": {"type": "string", "enum": ["npc", "nation", "player"]},
       "b_name": {"type": "string"},
       "value": {"type": "integer"},
       "note": {"type": "string"},
@@ -308,6 +352,27 @@ _reg("apply_code", "用沙箱 Python 代码改写游戏行为（世界级能力�
       "name": {"type": "string", "description": "补丁短名（可选）"}},
      ["source"])
 
+_reg("define_rule",
+     "现场编写并注册一条持续生效的事件驱动规则（沙箱仿真代码）。当玩家希望某种效果从此以后自动、反复发生"
+     "（如每走一步得金币/脚下雪融化成草地/交谈后对方好感上升/每小时回血）时优先用它。"
+     "规则只读 ctx，返回效果字典列表，由引擎在对应事件后自动执行并校验。"
+     f"trigger 可选：{', '.join(SIM_TRIGGERS)}（{'; '.join(f'{k}={v}' for k, v in {'move': '每次成功移动后', 'tick': '时间推进后', 'talk': '每次对话结束后', 'action': '每次自由动作生效后'}.items())}）。"
+     "code 必须定义 def rule(ctx): 并 return 效果列表（最多4条），可用 op："
+     + "/".join(SIM_RULE_OPS) + "。沙箱不支持 import/while/class/try/.append()，列表请用 out = out + [x]。",
+     {"name": {"type": "string", "description": "规则短名，中文或英文均可，≤24字"},
+      "trigger": {"type": "string", "enum": list(SIM_TRIGGERS),
+                  "description": "触发事件：move=每次成功移动后；tick=时间推进后；talk=每次对话结束后；action=每次自由动作生效后"},
+      "description": {"type": "string", "description": "这条规则做什么（简体中文，展示给玩家与后续判断）"},
+      "code": {"type": "string",
+               "description": "沙箱 Python 代码，必须定义 def rule(ctx): 并返回效果字典列表，例如：\ndef rule(ctx):\n    return [{\"op\":\"grant\",\"item\":\"金币\",\"qty\":1}]"},
+      "reason": {"type": "string", "description": "为什么世界规则如此（中文）"}},
+     ["name", "trigger", "description", "code"])
+
+_reg("remove_rule", "解除一条已经生效的自定义规则（按规则名）。",
+     {"name": {"type": "string", "description": "要解除的规则名（见当前自定义规则摘要）"},
+      "reason": {"type": "string"}},
+     ["name"])
+
 _reg("set_cost_hours", "声明本次动作耗时（小时，可向下压低程序按效果估算的耗时）。",
      {"cost_hours": {"type": "number"}},
      ["cost_hours"])
@@ -325,10 +390,10 @@ _reg("npc_reaction", "声明 NPC 回答后的情绪与采取的行动。",
       "action": {"type": "string", "enum": REACTION_ACTIONS}},
      ["action"])
 
-_reg("remember", "让 NPC 记住这次对话产生的新事实。",
+_reg("remember", "让 NPC 记住这次对话产生的新事实。只能记录谈话内容、态度或口头承诺，不得写成已把物品交给/递给玩家。",
      {"kind": {"type": "string", "enum": ["fact", "promise", "grudge", "debt", "goal"]},
       "about": {"type": "string", "description": "涉及的人或地（必须是已有实体）"},
-      "text": {"type": "string"}},
+      "text": {"type": "string", "description": "客观记录对话事实或承诺，禁止虚构已向玩家交付物品"}},
      ["text"])
 
 _reg("update_relation", "改变 NPC 与玩家之间的关系。",
@@ -389,6 +454,8 @@ _CHANGE_PROPS: Dict[str, Any] = {
     "reason": {"type": "string"},
     "set": {
         "type": "object",
+        "description": "仅 nation 改动可用；relation/memory 不要填 set，"
+                       "请分别写 kind/value 或 text",
         "properties": {
             "gov": {"type": "string"}, "tech": {"type": "string"},
             "magic": {"type": "string"}, "summary": {"type": "string"},
@@ -465,9 +532,15 @@ _reg("propose_quest", "提出一条与当前地理、名录和世界大势挂钩
           "items": {
               "type": "object",
               "properties": {
-                  "name": {"type": "string"}, "race": {"type": "string"},
-                  "role": {"type": "string"}, "personality": {"type": "string"},
-                  "appearance": {"type": "string"},
+                  "kind": {"type": "string", "enum": ["npc", "object"],
+                           "description": "npc=人物（默认）；object=地点、建筑、器物等非人物实体"},
+                  "name": {"type": "string"},
+                  "race": {"type": "string", "description": "仅 kind=npc"},
+                  "role": {"type": "string"},
+                  "personality": {"type": "string", "description": "仅 kind=npc"},
+                  "appearance": {"type": "string", "description": "仅 kind=npc"},
+                  "desc": {"type": "string",
+                           "description": "仅 kind=object：外观与用途描写"},
                   "dx": {"type": "integer"}, "dy": {"type": "integer"},
               },
               "required": ["name"],
@@ -476,8 +549,9 @@ _reg("propose_quest", "提出一条与当前地理、名录和世界大势挂钩
 
 
 TASK_TOOL_NAMES: Dict[str, List[str]] = {
-    "action": ["set_tile", "create_object", "destroy_object", "create_npc",
-               "move_player", "set_npc", "world_misc", "apply_rule", "apply_code",
+    "action": ["set_tile", "create_object", "destroy_object", "update_object",
+               "move_object", "create_npc", "move_player", "set_npc", "world_misc",
+               "define_rule", "remove_rule", "apply_rule", "apply_code",
                "set_cost_hours", "register_action"],
     "dialogue": ["npc_reaction", "remember", "update_relation", "update_quest"],
     "evolve": ["report_evolution", "apply_changes", "glossary_add"],
@@ -501,8 +575,8 @@ def tools_for_task(task: str) -> List[dict]:
 
 def core_effect_to_tool(eff: str) -> str:
     """Map an effect op to the tool that accepts the same fields."""
-    if eff in ("set_tile", "create_object", "destroy_object", "create_npc",
-               "move_player", "set_npc"):
+    if eff in ("set_tile", "create_object", "destroy_object", "move_object",
+               "create_npc", "move_player", "set_npc"):
         return eff
     return "world_misc"
 
@@ -583,6 +657,48 @@ class ToolBox:
         return list(self.audit[-limit:])
 
     # ------------------------------------------------------ action conversion
+    @staticmethod
+    def _looks_like_meta_action_narrative(text: Any) -> bool:
+        """True when the model's 'narrative' is really a tool-use plan.
+
+        Live runs produced content like "我先处理这次行动的各个效果：让蒋冻指
+        带路……" which was then stored as the player's world event, exposing the
+        planning preamble as in-world history and contradicting what the effect
+        tools actually applied.
+        """
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        # Action prose is addressed to the player as "你"; any third-person
+        # "玩家" is the model analysing the situation instead of narrating it.
+        if "玩家" in raw:
+            return True
+        # Coordinates / offsets are planning artifacts, never story prose.
+        if re.search(r"\(\s*-?\d+\s*,\s*-?\d+\s*\)", raw):
+            return True
+        if "dx=" in raw or "dy=" in raw:
+            return True
+        strong = (
+            "修正方案", "重新审视", "重新考虑", "重新判断", "先移动", "先靠近",
+            "再执行", "再调用", "工具调用", "效果工具", "根据现场", "现场信息",
+            "空白格", "可通行格", "目标格", "相对偏移", "实际距离", "动作核心",
+            "无法直接踏入", "应该可以通行", "在3格范围内", "在 3 格范围内",
+            "在4格范围内", "在 4 格范围内",
+            "可行性", "让我重新",
+        )
+        if any(h in raw for h in strong):
+            return True
+        head = raw[:90]
+        hints = ("效果", "工具", "调用", "生成", "处理", "判断", "可行性",
+                 "确认", "系统", "参数", "动作")
+        if re.match(r"^(?:好的[，,。\s]*)?(?:我先|让我|我来|我需要|接下来我|首先我|"
+                    r"先让我|先确认|先判断|先处理)", head):
+            if any(h in head for h in hints):
+                return True
+        if "各个效果" in head or ("这次行动" in head and "效果" in head):
+            return True
+        return False
+
     def action_to_program(self, response: dict, player) -> Tuple[dict, Dict[str, str]]:
         """Convert native action tool calls into the legacy program dict.
 
@@ -593,7 +709,9 @@ class ToolBox:
         calls = _iter_tool_calls(response)
         content = _response_content(response)
         effects: List[dict] = []
+        effect_ids: List[str] = []
         patches: List[dict] = []
+        patch_ids: List[str] = []
         errors: Dict[str, str] = {}
         register_spec: Optional[dict] = None
         register_id = ""
@@ -612,11 +730,24 @@ class ToolBox:
                     errors[cid] = msg
                     self._record("action", name, cid, "rejected", msg, args)
                     continue
-            if name in ("set_tile", "create_object", "destroy_object", "create_npc",
-                        "move_player", "set_npc"):
+            if name in ("set_tile", "create_object", "destroy_object", "update_object",
+                        "move_object", "create_npc", "move_player", "set_npc"):
+                if name == "set_tile":
+                    terr = normalize(str(args.get("terrain") or ""))
+                    wording = (str(args.get("name") or "")
+                               + str(args.get("desc") or ""))
+                    if is_solid(terr) and any(w in wording for w in _PASSAGE_WORDS):
+                        msg = (f"set_tile 把地形设成 {terr} 会挡住去路（{terr} 是实心地形），"
+                               "与要开出可通行豁口/坑道/入口的描述矛盾；请改用 road、ruins、"
+                               "hill、grass 等可通行地形并保留 name/desc 说明，"
+                               "只有确实要封死通路或挖竖井时才使用 cave 等实心地形")
+                        errors[cid] = msg
+                        self._record("action", name, cid, "rejected", msg, args)
+                        continue
                 eff = dict(args)
                 eff["op"] = name
                 effects.append(eff)
+                effect_ids.append(cid)
                 self._record("action", name, cid, "ok", "effect queued", args)
             elif name == "world_misc":
                 op = str(args.get("op") or "").strip()
@@ -625,9 +756,26 @@ class ToolBox:
                     errors[cid] = msg
                     self._record("action", name, cid, "rejected", msg, args)
                     continue
+                if op == "memory" and not str(
+                        args.get("npc") or args.get("name") or "").strip():
+                    msg = ("world_misc memory 必须用 npc 指定记住这件事的 NPC 名字；"
+                           "玩家自己的见闻只写进 event，不要写入 NPC 记忆")
+                    errors[cid] = msg
+                    self._record("action", name, cid, "rejected", msg, args)
+                    continue
+                if op == "event":
+                    skip = time_skip_claim(str(args.get("text") or ""))
+                    if skip:
+                        msg = (f"world_misc.event 的文本声称「{skip}」这类时间跳跃或"
+                               "长年流逝，但本回合真实时间只会按动作耗时推进数小时；"
+                               "不能把未发生的时间跳跃写进事件，请改写事件内容")
+                        errors[cid] = msg
+                        self._record("action", name, cid, "rejected", msg, args)
+                        continue
                 eff = dict(args)
                 eff["op"] = op
                 effects.append(eff)
+                effect_ids.append(cid)
                 self._record("action", name, cid, "ok", f"effect {op} queued", args)
             elif name == "apply_rule":
                 key = str(args.get("key") or "").strip()
@@ -645,6 +793,7 @@ class ToolBox:
                     continue
                 patches.append({"kind": "rule", "key": canonical, "value": value,
                                 "reason": str(args.get("reason") or "")})
+                patch_ids.append(cid)
                 self._record("action", name, cid, "ok",
                              f"{canonical}={value!r}", args)
             elif name == "apply_code":
@@ -659,7 +808,54 @@ class ToolBox:
                 if args.get("name"):
                     patch["name"] = str(args.get("name") or "")
                 patches.append(patch)
+                patch_ids.append(cid)
                 self._record("action", name, cid, "ok", "code patch queued", args)
+            elif name == "define_rule":
+                rname = str(args.get("name") or "").strip()[:24]
+                trigger = str(args.get("trigger") or "").strip().lower()
+                source = str(args.get("code") or args.get("source") or "").strip()
+                desc = str(args.get("description") or "").strip()[:160]
+                reason = str(args.get("reason") or "").strip()
+                err = ""
+                if not rname:
+                    err = "define_rule 缺少 name（规则短名）"
+                elif trigger not in SIM_TRIGGERS:
+                    err = (f"define_rule.trigger={trigger!r} 无效，"
+                           f"可用：{', '.join(SIM_TRIGGERS)}")
+                else:
+                    err = self.rules.sim_rule_slot_error(rname)
+                if not err:
+                    ok, msg = self.rules.validate_sim_rule(trigger, source)
+                    if not ok:
+                        err = "define_rule 代码不符合沙箱要求：" + msg
+                if err:
+                    errors[cid] = err
+                    self._record("action", name, cid, "rejected", err, args)
+                    continue
+                patch = {"kind": "simrule", "name": rname, "trigger": trigger,
+                         "description": desc or ("自定义规则「" + rname + "」"),
+                         "source": source, "reason": reason}
+                patches.append(patch)
+                patch_ids.append(cid)
+                self._record("action", name, cid, "ok",
+                             f"simrule {rname}[{trigger}] queued", args)
+            elif name == "remove_rule":
+                rname = str(args.get("name") or "").strip()[:24]
+                if not rname:
+                    err = "remove_rule 缺少 name（要解除的规则名）"
+                elif not self.rules.has_sim_rule(rname):
+                    active = "、".join(r["name"] for r in self.rules.list_sim_rules()) or "（无）"
+                    err = f"没有名为「{rname}」的自定义规则（现有：{active}）"
+                else:
+                    err = ""
+                if err:
+                    errors[cid] = err
+                    self._record("action", name, cid, "rejected", err, args)
+                    continue
+                patches.append({"kind": "remove_simrule", "name": rname,
+                                "reason": str(args.get("reason") or "")})
+                patch_ids.append(cid)
+                self._record("action", name, cid, "ok", f"remove simrule {rname}", args)
             elif name == "set_cost_hours":
                 try:
                     raw_cost = float(args.get("cost_hours"))
@@ -693,6 +889,89 @@ class ToolBox:
                 errors[cid] = msg
                 self._record("action", name, cid, "rejected", msg, args)
 
+        # ``update_object`` cannot make a solid tile walkable on its own.  In
+        # live play the model "pried open" a wall-mounted barricade object
+        # (solid:false + desc saying a narrow path was cleared) while the tile
+        # itself stayed mountain, so the narrative promised a passage that the
+        # movement rules still blocked.  Unless the same program changes that
+        # exact tile to non-solid terrain, reject the misleading claim and tell
+        # the model which coordinates to set_tile.
+        passable_tiles = set()
+        for eff in effects:
+            if str(eff.get("op") or "") != "set_tile":
+                continue
+            terr = normalize(str(eff.get("terrain") or ""))
+            if not is_solid(terr):
+                try:
+                    passable_tiles.add((int(eff.get("x")), int(eff.get("y"))))
+                except (TypeError, ValueError):
+                    continue
+        drop = set()
+        for idx, eff in enumerate(effects):
+            if str(eff.get("op") or "") != "update_object":
+                continue
+            try:
+                oid = int(eff.get("id"))
+            except (TypeError, ValueError):
+                continue
+            obj = self.store.get_object(oid)
+            if not obj:
+                continue
+            coord = (int(obj["x"]), int(obj["y"]))
+            tile = self.store.get_tile(self.wm.world_id, coord[0], coord[1])
+            if not tile or not is_solid(tile.get("terrain") or ""):
+                continue
+            wording = str(eff.get("desc") or "") + str(eff.get("name") or "")
+            if not any(w in wording for w in _CLEAR_PASSAGE_WORDS):
+                continue
+            if coord in passable_tiles:
+                continue
+            cid = effect_ids[idx] if idx < len(effect_ids) else ""
+            msg = (f"物体「{obj.get('name') or oid}」所在格 ({coord[0]},{coord[1]}) 的"
+                   f"地形仍是 {tile.get('terrain')}（实心、阻挡通行），单靠 update_object "
+                   "把物体改成可通过并不会让这一格能走；请同时调用 set_tile 把 "
+                   f"({coord[0]},{coord[1]}) 改成 road、ruins、hill、grass 等可通行地形"
+                   "并保留描述，才能真正清开通道")
+            errors[cid] = msg
+            self._record("action", "update_object", cid, "rejected", msg, eff)
+            drop.add(idx)
+        if drop:
+            effects = [e for i, e in enumerate(effects) if i not in drop]
+            effect_ids = [c for i, c in enumerate(effect_ids) if i not in drop]
+
+        # A negative grant means handing an item to an NPC, but the model may
+        # omit npc/name on the grant and name the recipient only in sibling
+        # set_npc / relation calls.  Propagate that recipient so the effect
+        # layer records the gift in the NPC's memory instead of losing it.
+        gift_target = ""
+        for eff in effects:
+            op = str(eff.get("op") or "")
+            if op == "set_npc":
+                gift_target = str(eff.get("name") or eff.get("npc") or "").strip()
+                if gift_target:
+                    break
+            elif op == "relation":
+                for kk, nk in (("a_kind", "a_name"), ("b_kind", "b_name")):
+                    nm = str(eff.get(nk) or "").strip()
+                    if (str(eff.get(kk) or "").lower() == "npc"
+                            and nm and nm not in ("旅人", "玩家", "你", "自己")):
+                        gift_target = nm
+                        break
+                if gift_target:
+                    break
+        if gift_target:
+            for eff in effects:
+                if str(eff.get("op") or "") != "grant":
+                    continue
+                if str(eff.get("npc") or eff.get("name") or "").strip():
+                    continue
+                try:
+                    qty = int(eff.get("qty", 1) or 1)
+                except (TypeError, ValueError):
+                    qty = 1
+                if qty < 0:
+                    eff["npc"] = gift_target
+
         new_action = None
         if register_spec is not None:
             if not effects:
@@ -704,6 +983,19 @@ class ToolBox:
                 new_action = register_spec
                 self._record("action", "register_action", register_id, "ok",
                              f"{register_spec['name']} ({len(effects)} effects)")
+
+        skip_claim = time_skip_claim(content)
+        if skip_claim:
+            msg = (f"动作叙事正文声称「{skip_claim}」这类时间跳跃或长年流逝，"
+                   "但自由动作真实耗时最多只有数小时；请按真实耗时改写结果画面，"
+                   "不要写过了多年、百年、万年或季节轮转百次")
+            if calls:
+                first_id = str(calls[0].get("id") or "")
+                prev = errors.get(first_id)
+                errors[first_id] = (prev + "；" + msg) if prev else msg
+            else:
+                errors["__narrative__"] = msg
+            self._record("action", "narrative", "__narrative__", "rejected", msg, {})
 
         narr_hits = english_words(content)
         if narr_hits:
@@ -717,14 +1009,41 @@ class ToolBox:
                 errors["__narrative__"] = msg
             self._record("action", "narrative", "__narrative__", "rejected", msg, {})
 
-        feasible = bool(calls)
-        narrative = content or ("你照做了。" if feasible else "你尝试了一下，但没有成功。")
+        effective = bool(effects or patches or new_action is not None)
+        # A rejected register_action or a lone set_cost_hours is not an action:
+        # treating any tool call as feasible produced a fake "你照做了。" with
+        # no effect and polluted the event history.
+        feasible = bool(calls) and effective
+        # Never force a second tool-call round merely because the model left
+        # the prose empty: the retry often re-emits only a subset of the
+        # accepted tool calls (e.g. dropping the negative grant), silently
+        # corrupting the action.  If an event effect already carries the
+        # narrative text, let it speak instead of inventing "你照做了。".
+        meta_narrative = self._looks_like_meta_action_narrative(content)
+        if meta_narrative:
+            self._record("action", "narrative", "__narrative__", "rejected",
+                         "叙事正文是工具使用计划而非结果画面", {})
+        has_event_text = any(
+            isinstance(e, dict) and str(e.get("op") or "").strip() == "event"
+            and str(e.get("text") or "").strip() for e in effects)
+        narrative_auto = False
+        if content.strip() and not meta_narrative:
+            narrative = content
+        elif feasible and has_event_text:
+            narrative = ""
+        elif feasible:
+            narrative = self._fallback_action_narrative(effects, patches, new_action)
+            narrative_auto = True
+        else:
+            narrative = "你尝试了一下，但没有成功。"
         program: Dict[str, Any] = {
             "feasible": feasible,
             "narrative": narrative,
             "effects": effects if feasible else [],
             "patches": patches if feasible else [],
         }
+        if narrative_auto:
+            program["narrative_auto"] = True
         if patches:
             program["patch"] = patches[0]
         if new_action is not None:
@@ -735,7 +1054,99 @@ class ToolBox:
         program["tool_calls"] = len(calls)
         return program, errors
 
+    @staticmethod
+    def _fallback_action_narrative(effects: list, patches: list,
+                                   new_action: Optional[dict]) -> str:
+        """Describe what actually happened when the model omitted prose.
+
+        Better than a blank "你照做了。" that hides whether anything changed;
+        every clause mirrors a concrete effect that will really be applied.
+        """
+        parts: List[str] = []
+        for eff in effects:
+            if not isinstance(eff, dict):
+                continue
+            op = str(eff.get("op") or "").strip()
+            if op == "grant":
+                item = str(eff.get("item") or "东西")
+                try:
+                    qty = int(eff.get("qty", 1) or 1)
+                except (TypeError, ValueError):
+                    qty = 1
+                if qty >= 0:
+                    parts.append(f"获得「{item}」x{qty}")
+                else:
+                    parts.append(f"交出「{item}」x{-qty}")
+            elif op == "create_object":
+                parts.append(f"造出「{eff.get('name') or '东西'}」")
+            elif op == "move_object":
+                parts.append(f"移动了「{eff.get('name') or '物件'}」")
+            elif op == "destroy_object":
+                parts.append("移除了一个物件")
+            elif op == "update_object":
+                parts.append("改变了既有物件的现状")
+            elif op == "set_tile":
+                parts.append("改变了脚下地形")
+            elif op == "move_player":
+                try:
+                    dx = int(eff.get("dx", 0) or 0)
+                    dy = int(eff.get("dy", 0) or 0)
+                except (TypeError, ValueError):
+                    dx = dy = 0
+                way = ""
+                if dy < 0:
+                    way += "北"
+                elif dy > 0:
+                    way += "南"
+                if dx > 0:
+                    way += "东"
+                elif dx < 0:
+                    way += "西"
+                if way:
+                    parts.append(f"向{way}挪了一步")
+            elif op in ("damage_player", "heal_player"):
+                parts.append("身体有了变化")
+        if patches:
+            sim_names = [str(p.get("name") or "").strip()
+                         for p in patches
+                         if isinstance(p, dict) and p.get("kind") == "simrule"]
+            sim_names = [n for n in sim_names if n]
+            if sim_names:
+                parts.append("让新规则「" + "、".join(sim_names) + "」从此自动生效")
+            removed = [str(p.get("name") or "").strip()
+                       for p in patches
+                       if isinstance(p, dict) and p.get("kind") == "remove_simrule"]
+            removed = [n for n in removed if n]
+            if removed:
+                parts.append("解除了规则「" + "、".join(removed) + "」")
+            if any(str(p.get("kind") or "") in ("rule", "hook", "code")
+                   for p in patches if isinstance(p, dict)):
+                parts.append("改写了世界法则")
+        if new_action:
+            parts.append(f"学会了动作「{new_action.get('title') or new_action.get('name') or '动作'}」")
+        if not parts:
+            return "你完成了这个动作。"
+        return "你" + "，".join(parts) + "。"
+
     # ----------------------------------------------------- evolution convert
+    def _existing_relation(self, a_kind: str, a_name: str,
+                           b_kind: str, b_name: str) -> Optional[dict]:
+        """Look up an existing edge so partial relation updates keep kind/value."""
+        wm = getattr(self, "wm", None)
+        wid = getattr(wm, "world_id", None) if wm is not None else None
+        if wid is None or not getattr(self, "store", None):
+            return None
+        try:
+            row = self.store.conn.execute(
+                "SELECT kind, value, note FROM relations WHERE world_id=? AND ("
+                "((a_kind=? AND a_name=? AND b_kind=? AND b_name=?) OR "
+                "(a_kind=? AND a_name=? AND b_kind=? AND b_name=?))) LIMIT 1",
+                (wid, a_kind, a_name, b_kind, b_name,
+                 b_kind, b_name, a_kind, a_name)).fetchone()
+        except Exception:  # noqa: BLE001 - best-effort recovery
+            return None
+        return dict(row) if row else None
+
     def evolve_to_data(self, response: dict,
                        require_report: bool = True) -> Tuple[dict, Dict[str, str]]:
         """Normalise and validate tool calls for evolution.
@@ -810,6 +1221,22 @@ class ToolBox:
                     if not ch["a_name"] or not ch["b_name"]:
                         problems.append(f"{pos} relation 需要 a_name 与 b_name")
                         continue
+                    if not ch.get("note") and ch.get("reason"):
+                        ch["note"] = ch.get("reason")
+                    if not str(ch.get("kind") or "").strip():
+                        for alt in ("relation_kind", "relation"):
+                            alt_val = str(ch.get(alt) or "").strip()
+                            if alt_val:
+                                ch["kind"] = alt_val
+                                break
+                    if not str(ch.get("kind") or "").strip() or ch.get("value") is None:
+                        existing = self._existing_relation(
+                            ch["a_kind"], ch["a_name"], ch["b_kind"], ch["b_name"])
+                        if existing:
+                            if not str(ch.get("kind") or "").strip():
+                                ch["kind"] = str(existing.get("kind") or "").strip()
+                            if ch.get("value") is None:
+                                ch["value"] = existing.get("value", 0)
                     if not str(ch.get("kind") or "").strip():
                         problems.append(
                             f"{pos} relation 缺少 kind（盟友/敌对/贸易/债主/亲属/师徒/世仇）")
@@ -826,6 +1253,16 @@ class ToolBox:
                 elif ctype == "memory":
                     if not ch.get("name") and ch.get("npc"):
                         ch["name"] = ch["npc"]
+                    if not str(ch.get("text") or "").strip():
+                        for alt in ("note", "reason", "content"):
+                            alt_val = str(ch.get(alt) or "").strip()
+                            if alt_val:
+                                ch["text"] = alt_val
+                                break
+                        if not str(ch.get("text") or "").strip() and isinstance(ch.get("set"), dict):
+                            alt_val = str(ch["set"].get("summary") or "").strip()
+                            if alt_val:
+                                ch["text"] = alt_val
                     if not str(ch.get("name") or "").strip() or not str(ch.get("text") or "").strip():
                         problems.append(f"{pos} memory 需要既有NPC的 name 与 text")
                         continue
@@ -999,6 +1436,12 @@ class ToolBox:
                     errors[cid] = msg
                     self._record("dialogue", name, cid, "rejected", msg, args)
                     continue
+                if claims_player_handover(text):
+                    msg = ("记忆文本声称已把物品交给/递给玩家，但对话无法实际转移物品；"
+                           "只能记录口头信息或承诺，不得把未发生的事写成记忆")
+                    errors[cid] = msg
+                    self._record("dialogue", name, cid, "rejected", msg, args)
+                    continue
                 data["memories"].append({
                     "kind": str(args.get("kind") or "fact"),
                     "about": str(args.get("about") or ""),
@@ -1010,10 +1453,17 @@ class ToolBox:
                     val = int(args.get("value") or 0)
                 except (TypeError, ValueError, OverflowError):
                     val = 0
+                rel_note = str(args.get("note") or "")
+                if claims_player_handover(rel_note):
+                    msg = ("关系备注声称已向玩家交付物品，但对话无法实际转移物品；"
+                           "请只描述态度、关系变化或口头承诺，实际交付须由玩家用 do 动作完成")
+                    errors[cid] = msg
+                    self._record("dialogue", name, cid, "rejected", msg, args)
+                    continue
                 data["relation_changes"].append({
                     "kind": str(args.get("kind") or "中立"),
                     "value": max(-5, min(5, val)),
-                    "note": str(args.get("note") or ""),
+                    "note": rel_note,
                 })
                 self._record("dialogue", name, cid, "ok",
                              f"{args.get('kind')} {val}", args)
@@ -1035,9 +1485,18 @@ class ToolBox:
                 errors[cid] = msg
                 self._record("dialogue", name, cid, "rejected", msg, args)
         reply_hits = english_words(content)
+        reply_msgs: List[str] = []
         if reply_hits:
-            msg = (f"回复正文夹带英文「{reply_hits[0]}」；NPC 台词只能使用简体中文，"
-                   "请改写后重新回答")
+            reply_msgs.append(
+                f"回复正文夹带英文「{reply_hits[0]}」；NPC 台词只能使用简体中文，"
+                "请改写后重新回答")
+        if claims_player_handover(content):
+            reply_msgs.append(
+                "回复正文声称已把物品递给/交给玩家，但对话无法真正转移物品（背包不会改变）；"
+                "禁止描写把东西递过去、让对方收下或“拿着”等已交付动作，"
+                "只能口头许诺、说明或指点，实际交付须由玩家用 do 动作完成；请改写回复后重新回答")
+        if reply_msgs:
+            msg = "；".join(reply_msgs)
             if calls:
                 first_id = str(calls[0].get("id") or "")
                 prev = errors.get(first_id)
@@ -1135,8 +1594,16 @@ class ToolBox:
                           errors: Dict[str, str]) -> List[dict]:
         """Build an assistant(tool_calls) + role:tool error round for one retry."""
         calls = _iter_tool_calls(response)
-        if not calls or not errors:
+        if not errors:
             return list(messages)
+        if not calls:
+            if "__reply__" not in errors:
+                return list(messages)
+            out = list(messages)
+            out.append({"role": "assistant", "content": _response_content(response)})
+            out.append({"role": "user",
+                        "content": "上面的回复被拒绝：" + errors["__reply__"]})
+            return out
         out = list(messages)
         out.append({
             "role": "assistant",
@@ -1158,8 +1625,10 @@ class ToolBox:
             out.append({"role": "tool", "tool_call_id": cid,
                         "content": ("被拒绝：" + msg) if msg else "已接受"})
         extra = [msg for key, msg in errors.items() if key not in ids and msg]
-        tail = ("上面的工具调用有部分被拒绝。请根据 role=tool 的说明修正后重新调用；"
-                "不要重复已被接受的调用。")
+        tail = ("上面的部分工具调用被拒绝，尚未执行。请根据 role=tool 的说明修正被拒绝的调用，"
+                "并重新给出完整的一轮工具调用：保留所有仍需要的已接受效果"
+                "（尤其是改变世界/人物/物件状态的调用），不要因为修正一条错误就丢掉其它有效效果，"
+                "也不要只留下 event 或叙述。")
         if extra:
             tail += " 另外：" + "；".join(extra)
         out.append({"role": "user", "content": tail})

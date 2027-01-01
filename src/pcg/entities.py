@@ -15,7 +15,7 @@ _DIRS = {
     "n": (0, -1), "north": (0, -1), "北": (0, -1), "w": (0, -1), "up": (0, -1),
     "s": (0, 1), "south": (0, 1), "南": (0, 1), "down": (0, 1),
     "a": (-1, 0), "west": (-1, 0), "西": (-1, 0), "left": (-1, 0),
-    "d": (1, 0), "east": (1, 0), "东": (1, 0), "right": (1, 0),
+    "d": (1, 0), "e": (1, 0), "east": (1, 0), "东": (1, 0), "right": (1, 0),
     "ne": (1, -1), "nw": (-1, -1), "se": (1, 1), "sw": (-1, 1),
 }
 
@@ -39,6 +39,20 @@ def normalize_inventory(value: Any) -> Dict[str, int]:
     return out
 
 
+# The UI tracks money as a single ``player.gold`` counter (header: 金币 N).
+# Period-flavoured money words from the model all belong to that same wallet;
+# storing them as ordinary bag items left the counter at 0.
+CURRENCY_ALIASES = {
+    "金币": "金币", "金钱": "金币", "硬币": "金币", "钱币": "金币", "货币": "金币",
+    "铜钱": "金币", "铜板": "金币", "银两": "金币", "银子": "金币", "银币": "金币",
+}
+
+
+def currency_name(item: Any) -> str:
+    """Canonical wallet label for a pure currency name, else ''."""
+    return CURRENCY_ALIASES.get(str(item or "").strip(), "")
+
+
 class Player:
     def __init__(self, store: Store, world_id: int, rules=None):
         self.store = store
@@ -48,6 +62,27 @@ class Player:
         if row is None:
             raise RuntimeError("player row missing")
         self.data = row
+        self._absorb_legacy_currency()
+
+    def _absorb_legacy_currency(self) -> None:
+        """Migrate currency items saved into inventory by old grant bugs."""
+        state = self.data.get("state")
+        if not isinstance(state, dict):
+            return
+        inv = normalize_inventory(state.get("inventory"))
+        moved = sum(v for k, v in inv.items() if currency_name(k))
+        if moved <= 0:
+            return
+        new_inv = {k: v for k, v in inv.items() if not currency_name(k)}
+        new_state = dict(state)
+        if new_inv:
+            new_state["inventory"] = new_inv
+        else:
+            new_state.pop("inventory", None)
+        gold = min(10 ** 9, int(self.data.get("gold") or 0) + moved)
+        self.store.update_player(self.world_id, gold=gold, state=new_state)
+        self.store.commit()
+        self.refresh()
 
     # -- convenience accessors
     @property

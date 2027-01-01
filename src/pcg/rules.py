@@ -16,12 +16,37 @@ game — the model must never be able to brick a save.
 """
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .sandbox import SandboxError, compile_hook, exec_patch, guard_callable, validate_code
 
 HOOKS = ("can_enter", "on_enter", "damage", "speech", "move_cost", "evolve_bias", "sim_npc")
+
+# Event-driven rules the model writes on the fly (``define_rule`` tool).
+# A rule is a sandboxed ``def rule(ctx): return [effect, ...]``; the engine
+# runs it after the corresponding world event and applies the returned
+# declarative effects through the same checked effect pipeline as actions.
+SIM_TRIGGERS = ("move", "tick", "talk", "action")
+SIM_TRIGGER_LABELS = {
+    "move": "玩家每次成功移动后",
+    "tick": "世界时间每推进一段后",
+    "talk": "玩家每次与 NPC 对话结束后",
+    "action": "玩家每次自由动作生效后",
+}
+# Only declarative world effects are allowed back out of a dynamic rule.
+# Program-changing ops (rule/hook/code/remove_patch/learn) and move_player are
+# deliberately excluded so a rule cannot recursively rewrite the rule layer or
+# teleport the player without going through a normal action.
+SIM_RULE_OPS = (
+    "grant", "damage_player", "heal_player", "damage_npc", "heal_npc",
+    "set_npc", "relation", "memory", "set_weather", "event",
+    "create_object", "update_object", "destroy_object", "set_tile", "move_object",
+)
+MAX_SIM_RULES = 12
+MAX_SIM_EFFECTS = 4
+MAX_SIM_RULES_PER_EVENT = 4
 
 DEFAULTS: Dict[str, Any] = {
     "npc_speech_max_chars": 0,      # 0 = unlimited
@@ -187,6 +212,8 @@ class RuntimeRules:
         self.code_errors: List[str] = []
         self.patch_failures: List[str] = []
         self.failures: List[str] = []   # rejected stuff worth showing the player
+        self.sim_rules: Dict[str, dict] = {}
+        self.sim_errors: List[str] = []
         self.load()
 
     def record_failure(self, msg: str) -> None:
@@ -229,6 +256,8 @@ class RuntimeRules:
         self.hooks = {}
         self.sources = {}
         self.code_errors = []
+        self.sim_rules = {}
+        self.sim_errors = []
         code_rows = []
         for row in self.store.list_patches(self.world_id, enabled_only=True):
             if row["kind"] == "rule":
@@ -249,6 +278,8 @@ class RuntimeRules:
                     self.store.commit()
                     if self.logger:
                         self.logger.error("disabled broken hook %s: %s", row["target"], exc)
+            elif row["kind"] == "simrule":
+                self._load_sim_rule(row)
             elif row["kind"] == "code":
                 code_rows.append(row)
         for row in code_rows:
@@ -293,6 +324,230 @@ class RuntimeRules:
         for row in self.store.list_patches(self.world_id, enabled_only=True):
             if row["kind"] == "code":
                 self._run_code(row, reapply=True)
+
+    # ------------------------------------------------------ dynamic sim rules
+    @staticmethod
+    def compile_sim_rule(trigger: str, source: str) -> Callable[[Dict[str, Any]], Any]:
+        """Compile and validate a model-written ``def rule(ctx): ...`` rule."""
+        trig = str(trigger or "").strip().lower()
+        if trig not in SIM_TRIGGERS:
+            raise SandboxError(f"未知触发事件 {trigger!r}（可用：{', '.join(SIM_TRIGGERS)}）")
+        src = str(source or "").strip()
+        if not src:
+            raise SandboxError("规则代码不能为空，必须定义 def rule(ctx): ...")
+        err = validate_code(src, extra_names={"ctx"})
+        if err:
+            raise SandboxError(err)
+        ns = exec_patch(src)
+        fn = ns.get("rule")
+        if not callable(fn):
+            raise SandboxError("规则代码必须定义函数 def rule(ctx): 并返回效果字典列表")
+        code = getattr(fn, "__code__", None)
+        if code is not None and int(getattr(code, "co_argcount", 0)) < 1:
+            raise SandboxError("rule 必须接受一个参数 ctx，例如 def rule(ctx):")
+        return guard_callable(fn)
+
+    @classmethod
+    def validate_sim_rule(cls, trigger: str, source: str) -> Tuple[bool, str]:
+        try:
+            cls.compile_sim_rule(trigger, source)
+        except SandboxError as exc:
+            return False, str(exc)
+        except Exception as exc:  # noqa: BLE001 - top-level patch error
+            return False, f"规则代码初始化失败：{exc}"
+        return True, ""
+
+    def _load_sim_rule(self, row: dict) -> None:
+        name = str(row.get("target") or "").strip()
+        if not name:
+            return
+        if len(self.sim_rules) >= MAX_SIM_RULES:
+            self.store.disable_patch(int(row["id"]))
+            self.store.commit()
+            msg = f"自定义规则「{name}」超出上限 {MAX_SIM_RULES}，已停用"
+            self.sim_errors.append(msg)
+            if self.logger:
+                self.logger.warning(msg)
+            return
+        meta = _loads(row.get("value_json"), {})
+        if not isinstance(meta, dict):
+            meta = {}
+        trigger = str(meta.get("trigger") or "").strip().lower()
+        try:
+            fn = self.compile_sim_rule(trigger, row.get("expr") or "")
+        except Exception as exc:  # noqa: BLE001 - one broken rule must not kill the save
+            self.store.disable_patch(int(row["id"]))
+            self.store.commit()
+            msg = f"自定义规则「{name}」无法载入并已停用：{exc}"
+            self.sim_errors.append(msg)
+            if self.logger:
+                self.logger.error(msg)
+            return
+        self.sim_rules[name] = {
+            "name": name,
+            "trigger": trigger,
+            "description": str(meta.get("description") or "").strip()[:160],
+            "source": str(row.get("expr") or ""),
+            "reason": str(row.get("reason") or ""),
+            "fn": fn,
+            "id": row.get("id"),
+        }
+
+    def sim_rule_slot_error(self, name: str) -> str:
+        nm = str(name or "").strip()[:24]
+        if nm and nm not in self.sim_rules and len(self.sim_rules) >= MAX_SIM_RULES:
+            return (f"自定义规则已达上限 {MAX_SIM_RULES} 条，"
+                    "请先用 remove_rule 解除一条旧规则")
+        return ""
+
+    def has_sim_rule(self, name: str) -> bool:
+        nm = str(name or "").strip()[:24]
+        if not nm:
+            return False
+        if nm in self.sim_rules:
+            return True
+        for row in self.store.list_patches(self.world_id, enabled_only=True):
+            if row.get("kind") == "simrule" and str(row.get("target") or "") == nm:
+                return True
+        return False
+
+    def add_sim_rule(self, name: str, trigger: str, source: str,
+                     description: str = "", reason: str = "", tick: int = 0,
+                     source_tag: str = "llm") -> Tuple[bool, str]:
+        nm = str(name or "").strip()[:24]
+        if not nm:
+            return False, "自定义规则缺少 name"
+        trig = str(trigger or "").strip().lower()
+        if trig not in SIM_TRIGGERS:
+            return False, f"未知触发事件 {trigger!r}（可用：{', '.join(SIM_TRIGGERS)}）"
+        slot_err = self.sim_rule_slot_error(nm)
+        if slot_err:
+            return False, slot_err
+        src = str(source or "").strip()
+        ok, err = self.validate_sim_rule(trig, src)
+        if not ok:
+            return False, f"规则代码被沙箱拒绝：{err}"
+        try:
+            fn = self.compile_sim_rule(trig, src)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"规则代码被沙箱拒绝：{exc}"
+        desc = str(description or "").strip()[:160]
+        meta = {"trigger": trig, "description": desc}
+        self.store.upsert_patch(self.world_id, "simrule", nm, value=meta,
+                                expr=src, reason=str(reason or "")[:200],
+                                source=source_tag, tick=tick)
+        self.store.commit()
+        row = self.store.get_patch(self.world_id, "simrule", nm) or {}
+        self.sim_rules[nm] = {
+            "name": nm,
+            "trigger": trig,
+            "description": desc,
+            "source": src,
+            "reason": str(reason or "")[:200],
+            "fn": fn,
+            "id": row.get("id"),
+        }
+        label = SIM_TRIGGER_LABELS.get(trig, trig)
+        suffix = f"（{desc}）" if desc else ""
+        return True, f"自定义规则「{nm}」已生效：{label}自动执行{suffix}"
+
+    def remove_sim_rule(self, name: str) -> Tuple[bool, str]:
+        nm = str(name or "").strip()[:24]
+        if not nm:
+            return False, "缺少要解除的规则名"
+        row = self.store.get_patch(self.world_id, "simrule", nm)
+        if not row:
+            for cand in self.store.list_patches(self.world_id, enabled_only=False):
+                if (cand.get("kind") == "simrule"
+                        and str(cand.get("target") or "").lower() == nm.lower()):
+                    row = cand
+                    break
+        if not row:
+            active = "、".join(sorted(self.sim_rules)) or "（无）"
+            return False, f"没有名为「{nm}」的自定义规则（现有：{active}）"
+        self.store.delete_patch(int(row["id"]))
+        self.store.commit()
+        self.sim_rules.pop(str(row.get("target") or nm), None)
+        return True, f"自定义规则「{row.get('target') or nm}」已解除"
+
+    def list_sim_rules(self) -> List[dict]:
+        out = []
+        for name, spec in self.sim_rules.items():
+            out.append({"name": name, "trigger": spec.get("trigger", ""),
+                        "description": spec.get("description", ""),
+                        "reason": spec.get("reason", ""),
+                        "source": spec.get("source", "")})
+        return out
+
+    def _disable_sim_rule(self, name: str, msg: str) -> None:
+        spec = self.sim_rules.pop(name, None)
+        if spec and spec.get("id") is not None:
+            self.store.disable_patch(int(spec["id"]))
+            self.store.commit()
+        if msg not in self.sim_errors:
+            self.sim_errors.append(msg)
+            del self.sim_errors[:-20]
+        if self.logger:
+            self.logger.error(msg)
+
+    @staticmethod
+    def clean_sim_effects(raw: Any) -> Tuple[List[dict], str]:
+        """Filter a rule's return value to allowlisted declarative effects."""
+        if raw is None:
+            return [], ""
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return [], "规则必须返回效果字典列表（或空列表）"
+        out: List[dict] = []
+        bad_ops: List[str] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            op = str(item.get("op") or "").strip()
+            if op not in SIM_RULE_OPS:
+                bad_ops.append(op or "?")
+                continue
+            clean: Dict[str, Any] = {}
+            for k, v in item.items():
+                if not isinstance(k, str) or not k or k.startswith("_") or k == "op":
+                    continue
+                if isinstance(v, str):
+                    clean[k] = v[:200]
+                elif isinstance(v, (int, float, bool)) or v is None:
+                    clean[k] = v
+            clean["op"] = op
+            out.append(clean)
+            if len(out) >= MAX_SIM_EFFECTS:
+                break
+        note = ""
+        if bad_ops:
+            note = "忽略了不允许的效果：" + "、".join(sorted(set(bad_ops))[:3])
+        return out, note
+
+    def run_sim_rules(self, trigger: str, ctx: Dict[str, Any]) -> List[dict]:
+        """Execute active rules for one event; never lets user code crash play."""
+        trig = str(trigger or "").strip().lower()
+        results: List[dict] = []
+        fired = 0
+        for name, spec in list(self.sim_rules.items()):
+            if spec.get("trigger") != trig:
+                continue
+            if fired >= MAX_SIM_RULES_PER_EVENT:
+                results.append({"name": name, "effects": [],
+                                "error": f"单次事件最多执行 {MAX_SIM_RULES_PER_EVENT} 条规则，本条已跳过"})
+                continue
+            fired += 1
+            try:
+                raw = spec["fn"](copy.deepcopy(ctx))
+            except Exception as exc:  # noqa: BLE001 - rule bugs must not kill the turn
+                msg = f"自定义规则「{name}」运行出错并已停用：{exc}"
+                self._disable_sim_rule(name, msg)
+                results.append({"name": name, "effects": [], "error": msg})
+                continue
+            effects, note = self.clean_sim_effects(raw)
+            results.append({"name": name, "effects": effects, "error": note})
+        return results
 
     @staticmethod
     def _code_target(name: Optional[str], source: str) -> str:
@@ -460,9 +715,14 @@ class RuntimeRules:
     # --------------------------------------------------------------- digests
     def rules_digest(self) -> str:
         diffs = {k: v for k, v in self.rules.items() if v != DEFAULTS.get(k)}
-        if not diffs:
-            return "（全部为默认值）"
-        return "；".join(f"{k}={v!r}" for k, v in diffs.items())
+        base = ("；".join(f"{k}={v!r}" for k, v in diffs.items())
+                if diffs else "（全部为默认值）")
+        sims = self.list_sim_rules()
+        if sims:
+            base += "；已生效自定义规则：" + "；".join(
+                f"{r['name']}[{r['trigger']}] {r['description'] or '（无说明）'}"
+                for r in sims)
+        return base
 
     def describe(self) -> List[str]:
         out = []
@@ -475,7 +735,14 @@ class RuntimeRules:
         for row in self.code_patches():
             out.append(f"代码补丁 #{row['id']} ← {row.get('reason', '')}\n"
                        + "\n".join("    " + ln for ln in (row.get("expr") or "").splitlines()))
+        for name, spec in self.sim_rules.items():
+            out.append(f"自定义规则「{name}」[{spec.get('trigger', '')}] "
+                       f"{spec.get('description', '')} ← {spec.get('reason', '')}\n"
+                       + "\n".join("    " + ln for ln in
+                                    str(spec.get("source", "")).splitlines()))
         for err in self.code_errors:
+            out.append(f"⚠ {err}")
+        for err in self.sim_errors:
             out.append(f"⚠ {err}")
         for fail in self.failures:
             out.append(f"⚠ 被拒：{fail}")

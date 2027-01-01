@@ -308,8 +308,8 @@ class MockBackend:
                     continue
                 op = str(eff.get("op") or "").strip()
                 args = {k: v for k, v in eff.items() if k != "op"}
-                if op in ("set_tile", "create_object", "destroy_object", "create_npc",
-                          "move_player", "set_npc"):
+                if op in ("set_tile", "create_object", "destroy_object", "update_object",
+                          "move_object", "create_npc", "move_player", "set_npc"):
                     add(op, args)
                 elif op in ("grant", "event", "set_weather", "damage_player",
                             "heal_player", "damage_npc", "heal_npc", "memory", "relation"):
@@ -335,6 +335,17 @@ class MockBackend:
                     fn_src = expr if expr.startswith("lambda") else f"lambda ctx: ({expr})"
                     add("apply_code", {"source": f'api["add_hook"]("{hook}", {fn_src})',
                                        "reason": reason})
+                elif kind == "simrule":
+                    add("define_rule", {
+                        "name": str(patch.get("name") or ""),
+                        "trigger": str(patch.get("trigger") or ""),
+                        "description": str(patch.get("description") or ""),
+                        "code": str(patch.get("source") or ""),
+                        "reason": reason,
+                    })
+                elif kind == "remove_simrule":
+                    add("remove_rule", {"name": str(patch.get("name") or ""),
+                                        "reason": reason})
             if data.get("cost_hours") is not None:
                 add("set_cost_hours", {"cost_hours": data.get("cost_hours")})
             new_action = data.get("new_action")
@@ -666,7 +677,16 @@ class MockBackend:
         }
 
     def _t_chunk(self, messages, seed) -> dict:
+        from .rng import hash_int
         biome = self._field(messages, "BIOME", "grass")
+        pos = self._field(messages, "POS", "0,0")
+        try:
+            px, py = (int(v) for v in pos.split(",", 1))
+        except (TypeError, ValueError):
+            px, py = 0, 0
+        # Different chunks must not invent the exact same two people; the world
+        # now treats one name as one identity and skips duplicates.
+        nseed = hash_int(seed, "chunk-pos", px, py, mod=10 ** 9)
         return {
             "summary": "缓坡与疏林交错，可见旧石堆。",
             "weather": pick(["晴，微风", "阴，湿冷", "小雨", "薄雾", "闷热"], seed, "w"),
@@ -685,19 +705,19 @@ class MockBackend:
                  "desc": "字迹被苔藓覆盖，依稀可辨一个古老的族徽。"},
             ],
             "npcs": [
-                {"x": 6, "y": 6, "name": pick(_MOCK_GIVEN, seed, "cn") + pick(_MOCK_SURNAME, seed, "cs"),
-                 "race": pick(_MOCK_RACES, seed, "cr"), "role": pick(_MOCK_ROLES, seed, "crole"),
+                {"x": 6, "y": 6, "name": pick(_MOCK_GIVEN, nseed, "cn") + pick(_MOCK_SURNAME, nseed, "cs"),
+                 "race": pick(_MOCK_RACES, nseed, "cr"), "role": pick(_MOCK_ROLES, nseed, "crole"),
                  "personality": "多疑，但提到古代遗迹时话会变多。",
                  "appearance": "左手戴着褪色的铜护腕，右眼有一道白色旧疤。",
                  "traits": ["独眼"]},
-                {"x": 9, "y": 11, "name": pick(_MOCK_GIVEN, seed, "cn2") + pick(_MOCK_SURNAME, seed, "cs2"),
-                 "race": pick(_MOCK_RACES, seed, "cr2"), "role": pick(_MOCK_ROLES, seed, "crole2"),
+                {"x": 9, "y": 11, "name": pick(_MOCK_GIVEN, nseed, "cn2") + pick(_MOCK_SURNAME, nseed, "cs2"),
+                 "race": pick(_MOCK_RACES, nseed, "cr2"), "role": pick(_MOCK_ROLES, nseed, "crole2"),
                  "personality": "寡言，习惯先观察再开口。",
                  "appearance": "总披着沾满灰的羊毛斗篷，右脚微跛。"},
             ],
             "relations": [
-                {"a": pick(_MOCK_GIVEN, seed, "cn") + pick(_MOCK_SURNAME, seed, "cs"),
-                 "b": pick(_MOCK_GIVEN, seed, "cn2") + pick(_MOCK_SURNAME, seed, "cs2"),
+                {"a": pick(_MOCK_GIVEN, nseed, "cn") + pick(_MOCK_SURNAME, nseed, "cs"),
+                 "b": pick(_MOCK_GIVEN, nseed, "cn2") + pick(_MOCK_SURNAME, nseed, "cs2"),
                  "kind": "雇主", "value": 2, "note": "一人雇另一人看守遗迹入口。"},
             ],
             "terrain_names": {"s": "锈砂垄", "m": "酸泥滩", "T": "铁叶林",
@@ -818,6 +838,19 @@ class MockBackend:
                          "desc": "你亲手挖出的竖井。"},
                         {"op": "event", "kind": "discovery", "text": "玩家又向下挖了一段。"},
                     ],
+                },
+            }
+        if any(k in intent for k in ("每走一步", "每一步", "走路得")):
+            return {
+                "feasible": True, "action": "step_gold", "cost_hours": 0,
+                "narrative": ("你以指尖在空气里划出一枚细小的符文，符文化作微光落在你的鞋尖与泥土之间；"
+                              "从这一刻起，这片土地上的每一次迈步都会在你的钱袋里留下一枚金币。"),
+                "patch": {
+                    "kind": "simrule", "name": "步步生金", "trigger": "move",
+                    "description": "每成功走一步就获得1枚金币",
+                    "source": ('def rule(ctx):\n'
+                               '    return [{"op": "grant", "item": "金币", "qty": 1}]'),
+                    "reason": "玩家希望每走一步都能得到一枚金币",
                 },
             }
         if any(k in intent for k in ("砍", "伐", "劈")):

@@ -13,13 +13,94 @@ from typing import Any, Dict, List, Optional
 from . import prompts
 from .config import cfg_get
 from .db import Store
-from .genres import clean_world_text, normalize_glossary
+from .genres import (claims_player_handover, clean_world_text, normalize_glossary,
+                     strip_handover_claims)
 from .llm import LLMClient, ToolsUnsupported, parse_json_loose
 from .rng import hash_int
 from .terrain import is_solid
 from .tokens import strip_english
 from .toolbox import ensure_toolbox, llm_supports_tools, tools_for_task
 from .world import LOD_CHUNK, LOD_REGION, LOD_ZONE, WorldManager
+
+_ENSURE_PLACE_ROLES = (
+    "歇脚点", "落脚点", "聚集点", "据点", "营地", "哨卡", "哨所", "关卡",
+    "驿站", "废墟", "遗迹", "残垣", "棚屋", "棚子", "木屋", "石屋", "房屋",
+    "建筑", "地点", "场所", "设施", "藏身处",
+)
+_ENSURE_STRUCTURE_WORDS = (
+    "木柱", "草顶", "茅草顶", "屋顶", "墙壁", "石墙", "门板", "栅栏",
+    "棚子", "棚屋", "屋子", "房子", "窑洞", "帐篷", "残墙", "断壁",
+    "废墟", "残垣", "石堆", "木架", "木桩", "梁柱", "瓦砾",
+)
+_ENSURE_PLACE_NAMES = (
+    "棚", "屋", "房", "驿", "塔", "桥", "庙", "祠", "寨", "堡", "仓",
+    "窑", "洞", "墓", "碑", "墙", "门", "楼", "阁", "亭", "台", "哨卡",
+    "营地", "据点", "废墟", "遗迹",
+)
+
+
+def _ensure_entity_kind(ent: dict, name: str) -> str:
+    """Classify an ensure_entity entry as a person or a world object.
+
+    The schema only used to describe person fields, so the model kept putting
+    places and buildings (e.g. a broken hunter's shed) into ensure_entity and
+    the engine dutifully spawned them as NPCs that could be talked to.  Trust
+    an explicit kind, but also catch obvious places written without one.
+    """
+    raw = str(ent.get("kind") or "").strip().lower()
+    if raw in ("object", "place", "building", "structure", "item", "location"):
+        return "object"
+    role = str(ent.get("role") or "").strip()
+    race = str(ent.get("race") or "").strip()
+    personality = str(ent.get("personality") or "").strip()
+    desc = " ".join(str(ent.get(k) or "") for k in ("appearance", "desc")).strip()
+    looks_place = (
+        any(w in role for w in _ENSURE_PLACE_ROLES)
+        or (not race and any(w in desc for w in _ENSURE_STRUCTURE_WORDS))
+        or (not race and not personality
+            and any(w in name for w in _ENSURE_PLACE_NAMES))
+    )
+    if raw in ("npc", "person", "character"):
+        return "object" if looks_place and not race else "npc"
+    return "object" if looks_place else "npc"
+
+
+def _ensure_object_kind(name: str, desc: str) -> str:
+    text = f"{name} {desc}"
+    if any(w in text for w in ("废墟", "残垣", "断壁", "遗迹", "残骸", "半塌",
+                               "废弃", "破棚", "废棚", "旧棚")):
+        return "ruin"
+    if any(w in text for w in ("石堆", "岩石", "裸岩")):
+        return "rock"
+    if any(w in text for w in ("火堆", "篝火", "余烬")):
+        return "fire"
+    if any(w in text for w in ("棚", "屋", "房", "驿", "塔", "桥", "庙", "祠",
+                               "寨", "堡", "仓", "窑", "墙", "门", "哨卡", "营地")):
+        return "building"
+    return "object"
+
+
+_DIALOGUE_SUMMARY_RE = re.compile(
+    r"(?:可以|愿意|会)告诉(?:旅人|玩家|对方|你)?[^。！？]{0,12}"
+    r"(?:哪里|怎么|什么|方向|去处|办法)"
+    r"|算是(?:给|答|交代|回复|回应)"
+    r"|给了(?:个|一个)?(?:方向|提示|说法)"
+)
+_DIALOGUE_QUOTES = "「」『』“”\"'"
+
+
+def _looks_like_third_person_dialogue_summary(text: str) -> bool:
+    """True when a reply is a narrator summary instead of NPC speech.
+
+    Live play produced replies like "他可以告诉旅人哪里可能有东西吃，算是给了
+    个方向" with no actual words from the NPC and no concrete answer.  Replies
+    that already contain quoted speech are left alone so action beats around
+    real dialogue keep working.
+    """
+    raw = str(text or "").strip()
+    if not raw or any(q in raw for q in _DIALOGUE_QUOTES):
+        return False
+    return bool(_DIALOGUE_SUMMARY_RE.search(raw))
 
 
 class Narrator:
@@ -106,14 +187,36 @@ class Narrator:
         )
         return "\n".join(lines)
 
-    def story_roster(self, player) -> str:
+    def story_roster(self, player, context: str = "") -> str:
         """Local NPC/object/place names the story may safely reference."""
         lines = []
+        nearby_names = set()
         npcs = self.store.npcs_near(self.world_id, player.x, player.y, 14, limit=12)
         if npcs:
+            def _npc_status(n: dict) -> str:
+                status = clean_world_text(str(n.get("status") or ""))[:36]
+                if status:
+                    return f"，状态：{status}"
+                last = clean_world_text(str((n.get("state") or {}).get("last") or ""))[:30]
+                return f"，近况：{last}" if last else ""
             lines.append("附近人物：" + "；".join(
                 f"{n['name']}（{n.get('race', '')}{n.get('role', '')}）@[{n['x']},{n['y']}]"
+                f"{_npc_status(n)}"
                 for n in npcs))
+            nearby_names = {n["name"] for n in npcs}
+        # A stale node summary in geography may name someone far away whose
+        # current status contradicts it (e.g. "赵残困在菜窖" while the NPC is
+        # already rescued).  Surface the live status of every NPC mentioned in
+        # the context so the story model resolves the conflict correctly.
+        if context:
+            mentioned = [n for n in self.store.list_npcs(self.world_id, alive_only=True)
+                         if n["name"] not in nearby_names and n["name"] in context]
+            if mentioned:
+                lines.append("相关人物近况（以自己的当前状态为准，旧概要若与之矛盾不得沿用）："
+                             + "；".join(
+                                 f"{n['name']}（{n.get('role', '')}）@[{n['x']},{n['y']}]"
+                                 f"：{clean_world_text(str(n.get('status') or ''))[:40] or '如常'}"
+                                 for n in mentioned[:8]))
         objs = self.store.objects_near(self.world_id, player.x, player.y, 14, limit=16)
         if objs:
             lines.append("附近物体：" + "；".join(
@@ -176,22 +279,34 @@ class Narrator:
             raw_ensure = []
         ensure_entries: List[dict] = []
         ensure_names: set = set()
+        ensure_kinds: Dict[str, str] = {}
         for ent in raw_ensure[:4]:
             if not isinstance(ent, dict):
                 continue
             name = clean_world_text(ent.get("name") or "")[:20]
-            if not name or name in known["npc"] or name in ensure_names:
+            if not name or name in ensure_names:
+                continue
+            kind = _ensure_entity_kind(ent, name)
+            if kind == "npc" and name in known["npc"]:
+                continue
+            if kind == "object" and name in known["object"]:
                 continue
             ensure_names.add(name)
+            ensure_kinds[name] = kind
             ensure_entries.append({
+                "kind": kind,
                 "name": name,
-                "race": clean_world_text(ent.get("race") or "")[:16],
+                "race": clean_world_text(ent.get("race") or "")[:16] if kind == "npc" else "",
                 "role": clean_world_text(ent.get("role") or "")[:20],
-                "personality": clean_world_text(ent.get("personality") or "")[:60],
-                "appearance": clean_world_text(ent.get("appearance") or "")[:80],
+                "personality": clean_world_text(ent.get("personality") or "")[:60] if kind == "npc" else "",
+                "appearance": clean_world_text(ent.get("appearance") or "")[:80] if kind == "npc" else "",
+                "desc": clean_world_text(
+                    ent.get("desc") or ent.get("appearance") or ent.get("role") or "")[:120],
                 "dx": ent.get("dx"),
                 "dy": ent.get("dy"),
             })
+        ensure_npc = {n for n, k in ensure_kinds.items() if k == "npc"}
+        ensure_obj = {n for n, k in ensure_kinds.items() if k == "object"}
         allowed_kinds = {"npc", "nation", "object", "place", "zone", "chunk"}
         valid_refs: List[dict] = []
         seen_refs: set = set()
@@ -208,17 +323,27 @@ class Narrator:
             if not name:
                 continue
             if kind == "npc":
-                ok = name in known["npc"] or name in ensure_names
+                if name in ensure_obj:
+                    kind = "object"
+                    ok = True
+                else:
+                    ok = name in known["npc"] or name in ensure_npc
             elif kind == "nation":
                 ok = name in known["nation"]
             elif kind == "object":
-                ok = name in known["object"]
+                if name in ensure_npc:
+                    kind = "npc"
+                    ok = True
+                else:
+                    ok = name in known["object"] or name in ensure_obj
             elif kind == "place":
                 ok = name in known["node"] or name in known["place"]
             elif kind in ("zone", "chunk"):
                 ok = name in known["node"]
             else:
                 ok = name in any_known or name in ensure_names
+                if ok and name in ensure_kinds:
+                    kind = ensure_kinds[name]
             if not ok:
                 hint = "" if kind in allowed_kinds or not kind else f"，kind={kind}"
                 problems.append(f"未知名「{name}」({kind or '未指定'}{hint})")
@@ -229,9 +354,9 @@ class Narrator:
                 valid_refs.append({"kind": kind or "any", "name": name})
         return valid_refs, ensure_entries, problems
 
-    def _materialize_story_entities(self, player, entries: List[dict]) -> List[str]:
-        """Spawn story-required new NPCs on free tiles near the player."""
-        created: List[str] = []
+    def _materialize_story_entities(self, player, entries: List[dict]) -> List[dict]:
+        """Spawn story-required NPCs or world objects on free tiles near the player."""
+        created: List[dict] = []
         if not entries:
             return created
         candidates: List[tuple] = []
@@ -241,10 +366,17 @@ class Narrator:
                     if max(abs(dx), abs(dy)) == r:
                         candidates.append((dx, dy))
         for ent in entries[:2]:
+            kind = ent.get("kind") or "npc"
             name = ent["name"]
-            if self.store.conn.execute(
+            if kind == "npc":
+                exists = self.store.conn.execute(
                     "SELECT 1 FROM npcs WHERE world_id=? AND name=?",
-                    (self.world_id, name)).fetchone():
+                    (self.world_id, name)).fetchone()
+            else:
+                exists = self.store.conn.execute(
+                    "SELECT 1 FROM objects WHERE world_id=? AND name=? AND alive=1",
+                    (self.world_id, name)).fetchone()
+            if exists:
                 continue
             ordered = list(candidates)
             try:
@@ -263,13 +395,23 @@ class Narrator:
                     continue
                 if any(o.get("solid") for o in self.store.objects_at(self.world_id, x, y)):
                     continue
+                if kind != "npc" and self.store.objects_at(self.world_id, x, y):
+                    continue
                 tick = int(self.store.get_world_tick(self.world_id) or 0)
-                self.store.add_npc(
-                    self.world_id, x, y, name, race=ent.get("race", ""),
-                    role=ent.get("role", ""), personality=ent.get("personality", ""),
-                    appearance=ent.get("appearance", ""),
-                    state={"origin": "story"}, tick=tick)
-                created.append(name)
+                if kind == "npc":
+                    self.store.add_npc(
+                        self.world_id, x, y, name, race=ent.get("race", ""),
+                        role=ent.get("role", ""), personality=ent.get("personality", ""),
+                        appearance=ent.get("appearance", ""),
+                        state={"origin": "story"}, tick=tick)
+                else:
+                    desc = ent.get("desc") or ent.get("appearance") or ent.get("role") or ""
+                    self.store.add_object(
+                        self.world_id, x, y,
+                        _ensure_object_kind(name, desc), name, desc,
+                        solid=0, state={"origin": "story"}, tick=tick)
+                created.append({"kind": "npc" if kind == "npc" else "object",
+                                "name": name})
                 placed = True
                 break
             if not placed and self.logger:
@@ -291,7 +433,10 @@ class Narrator:
         seed = hash_int("story", self.world_id, player.x, player.y, self.store.get_world_tick(self.world_id),
                         mod=2 ** 31)
         geography = self.story_geography(player)
-        roster = self.story_roster(player)
+        roster = self.story_roster(
+            player,
+            context="\n".join([geography, recent, world_events,
+                               quest["summary"] if quest else ""]))
 
         def _ask(feedback: str = "") -> dict:
             text = prompts.story_task(
@@ -328,7 +473,7 @@ class Narrator:
         if not isinstance(data, dict):
             data = {}
         for field in ("title", "summary", "objective", "stakes", "hint"):
-            data[field] = clean_world_text(data.get(field) or "")
+            data[field] = clean_world_text(data.get(field) or "").replace("玩家", "你")
         title = str(data.get("title") or "").strip()
         if not title:
             return None
@@ -338,14 +483,14 @@ class Narrator:
             data2 = _ask(feedback)
             if isinstance(data2, dict) and str(data2.get("title") or "").strip():
                 for field in ("title", "summary", "objective", "stakes", "hint"):
-                    data2[field] = clean_world_text(data2.get(field) or "")
+                    data2[field] = clean_world_text(data2.get(field) or "").replace("玩家", "你")
                 data = data2
                 title = str(data.get("title") or "").strip()
             if title:
                 valid_refs, ensure_entries, problems = self._validate_story_refs(data)
             else:
                 return None
-        created: List[str] = []
+        created: List[dict] = []
         if problems:
             # Still invalid after one retry: never land invented names.  Keep
             # only refs that already exist in the database.
@@ -359,18 +504,23 @@ class Narrator:
                     pass
             known = self._story_known()
             valid_refs = [r for r in valid_refs
-                          if not (r.get("kind") == "npc" and r["name"] not in known["npc"])]
+                          if not ((r.get("kind") == "npc" and r["name"] not in known["npc"])
+                                  or (r.get("kind") == "object"
+                                      and r["name"] not in known["object"]))]
             ensure_entries = []
         else:
             created = self._materialize_story_entities(player, ensure_entries)
-            for name in created:
-                if not any(r.get("kind") == "npc" and r.get("name") == name for r in valid_refs):
-                    valid_refs.append({"kind": "npc", "name": name})
+            for item in created:
+                if not any(r.get("kind") == item["kind"] and r.get("name") == item["name"]
+                           for r in valid_refs):
+                    valid_refs.append({"kind": item["kind"], "name": item["name"]})
             # ensure entities that could not find a free tile must not leave
             # dangling refs behind
             known = self._story_known()
             valid_refs = [r for r in valid_refs
-                          if not (r.get("kind") == "npc" and r["name"] not in known["npc"])]
+                          if not ((r.get("kind") == "npc" and r["name"] not in known["npc"])
+                                  or (r.get("kind") == "object"
+                                      and r["name"] not in known["object"]))]
         if quest:
             self.store.resolve_story(quest["id"], "replaced")
         data_obj = {"objective": str(data.get("objective") or ""),
@@ -378,7 +528,7 @@ class Narrator:
                     "hint": str(data.get("hint") or ""),
                     "refs": valid_refs}
         if created:
-            data_obj["entities"] = created
+            data_obj["entities"] = [c["name"] for c in created]
         self.store.set_story(
             self.world_id, int(self.store.get_world_tick(self.world_id) or 0), title,
             str(data.get("summary") or ""), "active", data_obj,
@@ -389,11 +539,21 @@ class Narrator:
         self.store.commit()
         return self.store.current_story(self.world_id)
 
-    def complete_story(self) -> None:
+    def complete_story(self, note: str = "", tick: Optional[int] = None,
+                       x: Optional[int] = None, y: Optional[int] = None,
+                       node_id: Optional[int] = None) -> str:
+        """Mark the active quest done and record the milestone in history."""
         quest = self.current_quest()
-        if quest:
-            self.store.resolve_story(quest["id"], "done")
-            self.store.commit()
+        if not quest:
+            return ""
+        title = str(quest.get("title") or "")
+        self.store.resolve_story(quest["id"], "done")
+        when = int(tick) if tick is not None else int(self.store.get_world_tick(self.world_id) or 0)
+        summary = f"任务「{title}」完成" + (f"：{note}" if note else "")
+        self.store.add_event(self.world_id, when, 3, node_id,
+                             int(x or 0), int(y or 0), "story", summary[:200])
+        self.store.commit()
+        return title
 
     # --------------------------------------------------------------- dialogue
     def npc_memory_digest(self, npc: dict, limit: int = 10) -> str:
@@ -513,8 +673,27 @@ class Narrator:
                     data = parsed
                 else:
                     data, errors = tb.dialogue_to_data(resp)
+                    if not errors and not str(resp.get("content") or "").strip():
+                        # The model sometimes returns only npc_reaction/remember/
+                        # update_relation calls with empty prose; that used to
+                        # become a bare "……" reply without any retry.
+                        errors = {"__reply__": (
+                            "普通回复正文为空：必须实际写出 NPC 对玩家这句话的回答，"
+                            "不能只调用工具而不说话")}
+                    if (not errors
+                            and _looks_like_third_person_dialogue_summary(data.get("reply"))):
+                        errors = {"__reply__": (
+                            "回复正文写成了第三人称摘要，没有 NPC 直接说出口的台词："
+                            "请用引号写出这位 NPC 亲口回答玩家的具体内容，不要用"
+                            "「他可以告诉旅人……算是给了个方向」这类概述代替回答")}
                     if errors:
                         fb = tb.feedback_messages(msgs, resp, errors)
+                        if "__reply__" in errors:
+                            fb.append({"role": "user", "content":
+                                "请在普通回复正文里用这位 NPC 的口吻直接说出具体回答"
+                                "（简体中文，可用引号写台词，给出方向/地名/条件/办法等实际信息，"
+                                "不要用第三人称摘要或「给了个方向」搪塞）；npc_reaction/"
+                                "remember/update_relation 等工具调用可以保留，但不能代替回答。"})
                         resp2 = self.llm.chat_tools(fb, tools, task="dialogue")
                         if resp2.get("tool_calls"):
                             data = tb.dialogue_to_data(resp2)[0]
@@ -549,6 +728,9 @@ class Narrator:
                 reply = hooked
             reply = self.rules.sanitize_speech(reply)
         reply = clean_world_text(reply, "……")
+        player_name = str(player.data.get("name") or "")
+        if claims_player_handover(reply, player_name):
+            reply = strip_handover_claims(reply, player_name, "……")
         tick = int(self.store.get_world_tick(self.world_id) or 0)
         self.store.add_dialogue(self.world_id, npc["id"], tick, "player", line)
         self.store.add_dialogue(self.world_id, npc["id"], tick, "npc", reply)
@@ -565,7 +747,7 @@ class Narrator:
         for mem in raw_memories[:3]:
             if isinstance(mem, dict) and mem.get("text"):
                 mem_text = clean_world_text(mem.get("text") or "")[:200]
-                if not mem_text:
+                if not mem_text or claims_player_handover(mem_text, player_name):
                     continue
                 self.store.add_memory(self.world_id, npc["id"], tick,
                                       str(mem.get("kind", "fact"))[:16],
@@ -579,11 +761,11 @@ class Narrator:
             # cannot silently stay empty.
             asked = clean_world_text(str(line or ""))[:40].strip("「」『』\"' ")
             said = clean_world_text(str(reply or ""))[:60].strip("「」『』\"' ")
-            mem_text = (f"玩家曾问我「{asked or '一些事情'}」，"
+            mem_text = (f"对方曾问我「{asked or '一些事情'}」，"
                         f"我答道「{said or '含糊作答'}」。")
             self.store.add_memory(
                 self.world_id, npc["id"], tick, "fact", mem_text[:200],
-                about=clean_world_text(player.data.get("name") or "")[:32] or "玩家")
+                about=clean_world_text(player.data.get("name") or "")[:32] or "旅人")
         raw_rels = data.get("relation_changes")
         if not isinstance(raw_rels, list):
             raw_rels = []
@@ -596,24 +778,25 @@ class Narrator:
                 rel_value = int(rel.get("value", 0) or 0)
             except (TypeError, ValueError, OverflowError):
                 rel_value = 0
+            rel_note = clean_world_text(rel.get("note") or "")[:160]
+            if claims_player_handover(rel_note, player_name):
+                rel_note = strip_handover_claims(rel_note, player_name, "")
             self.store.upsert_relation(
                 self.world_id, "npc", npc["name"], "player", player.data["name"],
                 kind=str(rel.get("kind", "中立"))[:16],
                 value=max(-5, min(5, rel_value)),
-                note=clean_world_text(rel.get("note") or "")[:160], tick=tick)
+                note=rel_note, tick=tick)
         self.store.prune_memories(npc["id"], keep=self.memory_keep)
         self.consolidate_memories(npc)
 
         action = str(data.get("action") or "none")
         created_quest = None
-        if action == "quest":
+        if action == "quest" and not quest:
             ad = data.get("action_data")
             if not isinstance(ad, dict):
                 ad = {}
             title = clean_world_text(ad.get("quest_title") or "").strip()
             if title:
-                if quest:
-                    self.store.resolve_story(quest["id"], "replaced")
                 summary = clean_world_text(ad.get("quest_summary") or "")
                 self.store.set_story(self.world_id, tick, title,
                                      summary, "active",
@@ -685,6 +868,54 @@ class Narrator:
             if isinstance(line, dict):
                 hits += len(re.findall(r"[A-Za-z]{2,}", str(line.get("text", ""))))
         return hits
+
+    @staticmethod
+    def _strip_internal_ids(text: str) -> str:
+        """Remove engine bookkeeping ids the narrator copied into chronicle prose.
+
+        Engine facts used to render ``actor_id=15`` as ``编号=15``; the model
+        echoed it as "编号十五，神志渐清".  The field is gone from prompts now,
+        and this is the last-line cleanup for any lingering wording.
+        """
+        raw = str(text or "")
+        if not raw or "编号" not in raw:
+            return raw
+        num = r"[零〇一二两三四五六七八九十百千0-9０-９]+"
+        raw = re.sub(r"[，,；;]\s*编号\s*[=：:为]?\s*" + num + r"\s*的?", "，", raw)
+        raw = re.sub(r"[，,；;]\s*编号\s*[=：:为]?\s*" + num, "", raw)
+        raw = re.sub(r"编号\s*[=：:为]?\s*" + num + r"\s*的?", "", raw)
+        raw = re.sub(r"[，,]{2,}", "，", raw)
+        raw = re.sub(r"^[，,；;\s]+", "", raw).strip()
+        return raw
+
+    def _fix_chronicle_year(self, text: str) -> str:
+        """Clamp hallucinated era years (e.g. "定和九年秋") to the real year.
+
+        The narrator prompt supplies facts as "第9天08时", and the model has
+        repeatedly turned the day number into an era year ("定和九年秋") even
+        though the world is only days old.  During the first game year only
+        ``元年`` is valid, so rewrite any numeric year after the world era.
+        """
+        raw = str(text or "")
+        if not raw:
+            return raw
+        try:
+            world = self.store.get_world(self.world_id) or {}
+            era = str(world.get("era") or "").strip()
+            tick = int(self.store.get_world_tick(self.world_id) or 0)
+        except Exception:  # noqa: BLE001 - narration must not break on repair
+            return raw
+        if not era or tick >= 24 * 360:
+            return raw
+        pattern = re.compile(re.escape(era) + r"\s*([元一二三四五六七八九十百千0-9]+)\s*年")
+
+        def _repl(match: "re.Match[str]") -> str:
+            token = match.group(1)
+            if token in ("元", "一"):
+                return match.group(0)
+            return f"{era}元年"
+
+        return pattern.sub(_repl, raw)
 
     def narrate_pending(self, limit: int = 12, force: bool = False) -> int:
         """Turn engine-produced facts into prose.
@@ -795,6 +1026,8 @@ class Narrator:
                 text = strip_english(str(line.get("text", ""))).strip()
                 if not text:
                     continue
+                text = self._strip_internal_ids(text)
+                text = self._fix_chronicle_year(text)
                 if used_tools:
                     ev = by_id.get(idx)
                     if ev is not None:
